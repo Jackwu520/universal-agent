@@ -38,8 +38,15 @@ import threading
 import time
 import uuid
 from collections.abc import Callable
+from contextlib import AbstractContextManager, nullcontext
 from pathlib import Path
-from typing import Any
+from typing import Any, TypedDict, Unpack
+
+
+class CommitChecks(TypedDict, total=False):
+    """调用方可在每次实际替换前同步复检，并将其锁保持到该次替换结束。"""
+
+    replace_guard: Callable[[Path], AbstractContextManager[None]]
 
 
 class FileChangedDuringWrite(OSError):
@@ -82,6 +89,7 @@ def _replace_with_retry(
     *,
     expected_sha256: str | None = None,
     expect_absent: bool = False,
+    replace_guard: Callable[[Path], AbstractContextManager[None]] | None = None,
 ) -> None:
     """`os.replace` 在 Windows 上目标被短暂占用时重试；重试耗尽照常抛出。
 
@@ -99,13 +107,15 @@ def _replace_with_retry(
             )
             if existing_mode is not None:
                 os.chmod(tmp, existing_mode)
-        try:
-            os.replace(tmp, path)
-            return
-        except PermissionError:
-            if attempt == 9:
-                raise
-            time.sleep(0.01 * (attempt + 1))
+        # 只有 replace 自身的短时占用可重试。守卫拒绝立即退出，退避时不持锁。
+        with replace_guard(path) if replace_guard is not None else nullcontext():
+            try:
+                os.replace(tmp, path)
+                return
+            except PermissionError:
+                if attempt == 9:
+                    raise
+        time.sleep(0.01 * (attempt + 1))
 
 
 def _create_private_tmp(path: Path) -> Path:
@@ -151,6 +161,7 @@ def commit_atomic_write(
     *,
     expected_sha256: str | None = None,
     expect_absent: bool = False,
+    **checks: Unpack[CommitChecks],
 ) -> None:
     """提交阶段（同步执行，不应被取消打断）：版本校验 → chmod 权限 → replace。
 
@@ -175,7 +186,9 @@ def commit_atomic_write(
             existing_mode = None
         if existing_mode is not None:
             os.chmod(tmp, existing_mode)
-    _replace_with_retry(tmp, path, expected_sha256=expected_sha256, expect_absent=expect_absent)
+    _replace_with_retry(
+        tmp, path, expected_sha256=expected_sha256, expect_absent=expect_absent, **checks
+    )
 
 
 def atomic_write_bytes(
@@ -201,7 +214,7 @@ def atomic_write_bytes(
         raise
 
 
-def atomic_write_text(path: Path, text: str) -> None:
+def atomic_write_text(path: Path, text: str, *, durable: bool = False) -> None:
     """临时文件 + `os.replace` 原子落盘；Windows 上目标被短暂占用时有界重试。
 
     目标目录不存在则先创建。重试 10 次（每次间隔递增 10ms）避免杀毒/索引/
@@ -213,8 +226,21 @@ def atomic_write_text(path: Path, text: str) -> None:
     path.parent.mkdir(parents=True, exist_ok=True)
     tmp = _create_private_tmp(path)
     try:
-        tmp.write_text(text, encoding="utf-8")
+        if durable:
+            with tmp.open("w", encoding="utf-8") as stream:
+                stream.write(text)
+                stream.flush()
+                os.fsync(stream.fileno())
+        else:
+            tmp.write_text(text, encoding="utf-8")
         commit_atomic_write(tmp, path)
+        # POSIX 还需同步目录项。Windows 没有等价的可移植目录 fsync。
+        if durable and os.name == "posix":
+            directory = os.open(path.parent, os.O_RDONLY | getattr(os, "O_DIRECTORY", 0))
+            try:
+                os.fsync(directory)
+            finally:
+                os.close(directory)
     except BaseException:
         discard_prepared_write(tmp)
         raise

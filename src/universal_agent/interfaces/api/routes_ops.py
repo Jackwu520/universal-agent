@@ -23,6 +23,7 @@ from typing import Any, Literal
 from fastapi import APIRouter, HTTPException, Query, Request
 from pydantic import BaseModel, Field
 
+from universal_agent.interfaces.api.auth import ObjectAccess, session_visible, task_visible
 from universal_agent.interfaces.api.product_support import (
     EVENT_SCHEDULE_CHANGED,
     ApiDeps,
@@ -183,6 +184,7 @@ class ReminderPatch(BaseModel):
 def register_ops_routes(api: Any, deps: ApiDeps) -> None:
     state = deps.state
     router = APIRouter()
+    objects = ObjectAccess(deps.get_runtime)
 
     def _require_feature(attr: str, feature: str, message: str) -> Any:
         value = getattr(deps.get_runtime(), attr, None)
@@ -240,18 +242,31 @@ def register_ops_routes(api: Any, deps: ApiDeps) -> None:
 
     # ——— 通知历史（进程内，有界） ———
 
+    def _notice_window(request: Request) -> tuple[list[dict[str, Any]], str, int]:
+        items = [
+            item
+            for item in state.notice_history.items(limit=_MAX_PAGE)
+            if objects.notice_event_visible(request, item["type"], item["data"])
+        ]
+        # 本机控制台能管理旧记录，不能代设备用户推进游标。
+        key = (
+            "control_notice_ack_id"
+            if getattr(request.state, "ua_control", False)
+            else "notice_ack_id"
+        )
+        return items, key, int(getattr(state, key, 0) or 0)
+
     @router.get("/notices/history")
     async def notices_history(
+        request: Request,
         since: int | None = Query(default=None, ge=0),
         limit: int = Query(default=50, ge=1, le=_MAX_PAGE),
     ) -> dict[str, Any]:
-        history = state.notice_history
-        items = history.items(since=since, limit=limit)
-        ack_id = int(getattr(state, "notice_ack_id", 0) or 0)
-        recent = history.items(limit=_MAX_PAGE)
+        recent, _, ack_id = _notice_window(request)
+        items = [item for item in recent if since is None or item["id"] > since][-limit:]
         return {
             "items": items,
-            "last_id": history.last_id(),
+            "last_id": recent[-1]["id"] if recent else 0,
             "ack_id": ack_id,
             "unread": sum(1 for item in recent if int(item["id"]) > ack_id),
             "persistent": False,
@@ -259,20 +274,26 @@ def register_ops_routes(api: Any, deps: ApiDeps) -> None:
         }
 
     @router.post("/notices/ack")
-    async def notices_ack(payload: NoticeAckRequest) -> dict[str, Any]:
-        history = state.notice_history
-        last_id = history.last_id()
-        target = last_id if payload.last_id is None else min(payload.last_id, last_id)
-        previous = int(getattr(state, "notice_ack_id", 0) or 0)
+    async def notices_ack(payload: NoticeAckRequest, request: Request) -> dict[str, Any]:
+        recent, key, previous = _notice_window(request)
+        last_id = recent[-1]["id"] if recent else 0
+        target = max(
+            (
+                item["id"]
+                for item in recent
+                if payload.last_id is None or item["id"] <= payload.last_id
+            ),
+            default=0,
+        )
         current = max(previous, target)
-        state.notice_ack_id = current
-        unread = sum(1 for item in history.items(limit=_MAX_PAGE) if int(item["id"]) > current)
+        setattr(state, key, current)
+        unread = sum(1 for item in recent if int(item["id"]) > current)
         return {"acked": current, "last_id": last_id, "unread": unread}
 
     # ——— R04：通知态四态诊断（只补通知，不重跑业务） ———
 
     @router.get("/notify-state/recovery-candidates")
-    async def notify_state_recovery_candidates() -> dict[str, Any]:
+    async def notify_state_recovery_candidates(request: Request) -> dict[str, Any]:
         """列出 notify_state=SUBMITTED/FAILED 的任务，供重启补偿与人工核对。
 
         只读端点；补发由通知服务既有 recover()/process_retries() 与驱动启动补偿完成。
@@ -290,6 +311,7 @@ def register_ops_routes(api: Any, deps: ApiDeps) -> None:
             }
             for task in tasks.list_tasks()
             if str(task.notify_state or "").strip().lower() in pending
+            and task_visible(request, task)
         ]
         return {"items": items, "count": len(items)}
 
@@ -454,8 +476,133 @@ def register_ops_routes(api: Any, deps: ApiDeps) -> None:
         )
         return tuple(getattr(module, name) for name in names)
 
+    def _prompt_visible(request: Request, record: Any) -> bool:
+        # 提示计划必须同时证明创建者与指定目标；历史按当时快照再查，不从新版本继承。
+        if getattr(request.state, "ua_control", False):
+            return True
+        if (
+            getattr(record, "kind", None) != "schedule"
+            and getattr(record, "schedule_kind", None) != "schedule"
+        ):
+            return True  # 提醒、事件、心跳和主动任务保留各自的原协议。
+        refs = (record.payload.get("created_by"), record.payload.get("session_id"))
+        actual = getattr(record, "delivery_session_id", None)
+        if actual and not session_visible(request, actual):
+            return False
+        return all(
+            isinstance(sid, str) and bool(sid) and session_visible(request, sid) for sid in refs
+        )
+
+    def _visible_schedule(request: Request, sched: Any, schedule_id: str) -> Any:
+        schedule = sched.get_schedule(schedule_id)
+        if schedule is None or not _prompt_visible(request, schedule):
+            raise _not_found("schedule_not_found", "调度不存在或未授权")
+        return schedule
+
+    def _trigger_view(sched: Any, trigger: Any) -> dict[str, Any]:
+        data = _dump(trigger)
+        if data.get("schedule_kind") != "schedule":
+            return data
+        data.pop("payload", None)
+        data.pop("correlation_id", None)
+        if data.get("status") == "pending":
+            if not data.get("delivery_guarded"):
+                delivery = "legacy_unknown"
+            elif not data.get("claimed_at"):
+                delivery = "waiting"
+            else:
+                delivery = "in_flight" if sched.prompt_running(trigger) else "unconfirmed"
+                target = data.get("delivery_session_id")
+                if (
+                    delivery == "in_flight"
+                    and target
+                    and sched.prompt_current(trigger)
+                    and any(
+                        item.schedule_trigger_id == trigger.id
+                        for item in deps.get_runtime().approvals.pending(target)
+                    )
+                ):
+                    delivery = "waiting_approval"
+        else:
+            delivery = "settled"
+        data["delivery"] = delivery
+        # 仅固定回执码出界，不向页面返回历史异常正文、路径或原始提示词。
+        if data.get("detail") not in (
+            "prompt_queued",
+            "missing_prompt",
+            "unbound_session",
+            "invalid_source",
+            "busy",
+            "not_found",
+            "unavailable",
+            "readonly",
+            "workspace_mismatch",
+            "no_scheduled_host",
+            "unbound_workspace",
+            "turn_tools_failed",
+            "delivery_unconfirmed",
+            "max_runs_reached",
+            "turn_completed",
+            "turn_interrupted",
+            "turn_blocked",
+            "turn_error",
+            "turn_max_tokens",
+            "turn_no_turn",
+            "turn_forked",
+            "stale_trigger",
+            "schedule_paused",
+            "schedule_cancelled",
+            "schedule_modified",
+            "superseded_by_retention",
+        ):
+            data["detail"] = None
+        return data
+
+    def _schedule_view(request: Request, sched: Any, schedule: Any) -> dict[str, Any]:
+        data = _dump(schedule)
+        if data.get("kind") == "schedule":
+            payload = data.get("payload") or {}
+            data["execution_bound"] = schedule.execution_bound
+            data["payload"] = {
+                k: payload[k] for k in ("name", "new_session", "max_runs") if k in payload
+            }
+            data.pop("correlation_id", None)
+        # 使用与游标一起落盘的精确主键，按索引读取；不扫全局最近 N 条、不推断旧版成功。
+        key = data.pop("last_trigger_id", None)
+        latest = sched.get_trigger(key) if key else None
+        if (
+            latest is not None
+            and latest.schedule_id == schedule.id
+            and latest.schedule_kind == schedule.kind
+            and _prompt_visible(request, latest)
+        ):
+            row = _trigger_view(sched, latest)
+            data["last_trigger"] = {
+                k: row.get(k)
+                for k in (
+                    "id",
+                    "delivery_session_id",
+                    "schedule_version",
+                    "scheduled_for",
+                    "fired_at",
+                    "processed_at",
+                    "status",
+                    "delivery",
+                    "claimed_at",
+                    "missed_count",
+                    "missed_count_lower_bound",
+                )
+            }
+            if data.get("kind") == "schedule":
+                data["last_trigger"]["detail"] = row.get("detail")
+        else:
+            data["last_trigger"] = None
+            data["history_unavailable"] = bool(key or schedule.fire_count)
+        return data
+
     @router.get("/schedules")
     async def list_schedules(
+        request: Request,
         kind: str | None = Query(default=None),
         status: str | None = Query(default=None),
         include_cancelled: bool = Query(default=True),
@@ -469,7 +616,11 @@ def register_ops_routes(api: Any, deps: ApiDeps) -> None:
         schedules = sched.list_schedules(
             kind=kind_value, status=status_value, include_cancelled=include_cancelled
         )
-        items = [_dump(item) for item in schedules]
+        items = [
+            _schedule_view(request, sched, item)
+            for item in schedules
+            if _prompt_visible(request, item)
+        ]
         items.sort(
             key=lambda item: (
                 str(item.get("next_fire_at") or "9999-12-31T23:59:59+00:00"),
@@ -479,18 +630,21 @@ def register_ops_routes(api: Any, deps: ApiDeps) -> None:
         return _paged_response(items, limit=limit, cursor=cursor, extra={"now": iso_now()})
 
     @router.get("/schedules/{schedule_id}")
-    async def get_schedule(schedule_id: str) -> dict[str, Any]:
+    async def get_schedule(schedule_id: str, request: Request) -> dict[str, Any]:
         sched = _scheduler()
-        schedule = sched.get_schedule(schedule_id)
-        if schedule is None:
-            raise _not_found("schedule_not_found", f"未知调度 {schedule_id!r}")
-        return {"schedule": _dump(schedule)}
+        schedule = _visible_schedule(request, sched, schedule_id)
+        return {"schedule": _schedule_view(request, sched, schedule)}
 
-    def _schedule_action(schedule_id: str, action: str) -> dict[str, Any]:
+    def _schedule_action(request: Request, schedule_id: str, action: str) -> dict[str, Any]:
         sched = _scheduler()
+        current = _visible_schedule(request, sched, schedule_id)
+        if action == "resume" and current.kind == "schedule" and not current.execution_bound:
+            raise HTTPException(409, detail="旧计划没有可信执行目录，请在原会话重新创建")
         try:
             if action == "cancel":
-                cancelled = bool(sched.cancel_schedule(schedule_id))
+                cancelled = bool(
+                    sched.cancel_schedule(schedule_id, expected_version=current.version)
+                )
                 if not cancelled:
                     raise _not_found("schedule_not_found", f"未知调度或已取消：{schedule_id!r}")
                 _emit_schedule_event(
@@ -502,15 +656,15 @@ def register_ops_routes(api: Any, deps: ApiDeps) -> None:
                 )
                 return {"cancelled": True, "schedule_id": schedule_id}
             schedule = (
-                sched.pause_schedule(schedule_id)
+                sched.pause_schedule(schedule_id, expected_version=current.version)
                 if action == "pause"
-                else sched.resume_schedule(schedule_id)
+                else sched.resume_schedule(schedule_id, expected_version=current.version)
             )
         except KeyError as exc:
             raise _not_found("schedule_not_found", f"未知调度 {schedule_id!r}") from exc
         except ValueError as exc:
             raise error_conflict("SCHEDULE_STATE_CONFLICT", str(exc)) from exc
-        data = _dump(schedule)
+        data = _schedule_view(request, sched, schedule)
         _emit_schedule_event(
             state,
             kind="schedule",
@@ -523,19 +677,20 @@ def register_ops_routes(api: Any, deps: ApiDeps) -> None:
     @router.post("/schedules/{schedule_id}/pause")
     async def pause_schedule(schedule_id: str, request: Request) -> dict[str, Any]:
         require_loopback(request, what="暂停调度")
-        return _schedule_action(schedule_id, "pause")
+        return _schedule_action(request, schedule_id, "pause")
 
     @router.post("/schedules/{schedule_id}/resume")
     async def resume_schedule(schedule_id: str, request: Request) -> dict[str, Any]:
         require_loopback(request, what="恢复调度")
-        return _schedule_action(schedule_id, "resume")
+        return _schedule_action(request, schedule_id, "resume")
 
     @router.post("/schedules/{schedule_id}/cancel")
     async def cancel_schedule(schedule_id: str, request: Request) -> dict[str, Any]:
         require_loopback(request, what="取消调度")
-        return _schedule_action(schedule_id, "cancel")
+        return _schedule_action(request, schedule_id, "cancel")
 
     def _trigger_list(
+        request: Request,
         *,
         schedule_id: str | None,
         kind: str | None,
@@ -556,12 +711,23 @@ def register_ops_routes(api: Any, deps: ApiDeps) -> None:
             origin=_optional_enum(origin_enum, origin, field="origin"),
             rule_id=rule_id,
         )
-        items = [_dump(item) for item in records]
+        visible = {
+            row.id
+            for row in sched.list_schedules()
+            if row.kind == "schedule" and _prompt_visible(request, row)
+        }
+        items = [
+            _trigger_view(sched, item)
+            for item in records
+            if _prompt_visible(request, item)
+            and (item.schedule_kind != "schedule" or item.schedule_id in visible)
+        ]
         _sort_desc(items, "scheduled_for", "id")
         return _paged_response(items, limit=limit, cursor=cursor, extra={"now": iso_now()})
 
     @router.get("/triggers")
     async def list_triggers(
+        request: Request,
         schedule_id: str | None = Query(default=None),
         kind: str | None = Query(default=None),
         status: str | None = Query(default=None),
@@ -571,6 +737,7 @@ def register_ops_routes(api: Any, deps: ApiDeps) -> None:
         cursor: str | None = Query(default=None),
     ) -> dict[str, Any]:
         return _trigger_list(
+            request,
             schedule_id=schedule_id,
             kind=kind,
             status=status,
@@ -583,13 +750,14 @@ def register_ops_routes(api: Any, deps: ApiDeps) -> None:
     @router.get("/schedules/{schedule_id}/triggers")
     async def list_schedule_triggers(
         schedule_id: str,
+        request: Request,
         limit: int = Query(default=100, ge=1, le=_MAX_PAGE),
         cursor: str | None = Query(default=None),
     ) -> dict[str, Any]:
         sched = _scheduler()
-        if sched.get_schedule(schedule_id) is None:
-            raise _not_found("schedule_not_found", f"未知调度 {schedule_id!r}")
+        _visible_schedule(request, sched, schedule_id)
         return _trigger_list(
+            request,
             schedule_id=schedule_id,
             kind=None,
             status=None,

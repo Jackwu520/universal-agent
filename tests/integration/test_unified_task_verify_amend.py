@@ -26,6 +26,7 @@ from universal_agent.session.store import SessionMeta
 
 START = datetime(2026, 12, 18, 10, 0, tzinfo=UTC)
 SELECTION = ModelSelection(provider="fake", model="m")
+LOCAL_CONTROL = {"x-ua-control-token": "temporary-task-fixture-only"}
 
 
 def _settings(tmp_path: Path) -> Settings:
@@ -61,12 +62,16 @@ async def _client(tmp_path: Path):
     registry = LlmRegistry()
     registry.register(FakeLlm([]), name="fake", make_default=SELECTION)
     rt = await Runtime.create(config, llm=registry, clock=_ManualClock())
-    app = create_app(config, runtime=rt)
+    app = create_app(config, runtime=rt, control_token=LOCAL_CONTROL["x-ua-control-token"])
     async with app.router.lifespan_context(app):
         transport = httpx.ASGITransport(app=app, client=("127.0.0.1", 12345))
         async with httpx.AsyncClient(
             transport=transport, base_url="http://test", timeout=10
         ) as client:
+            assert (await client.get("/tasks")).status_code == 403
+            assert (
+                await client.get("/api/admin/session", headers=LOCAL_CONTROL)
+            ).status_code == 200
             yield client, rt
 
 
@@ -140,14 +145,19 @@ async def test_reverify_uses_task_workspace_not_runtime_default(tmp_path: Path) 
     task_ws = tmp_path / "task_ws"
     runtime_ws.mkdir()
     task_ws.mkdir()
-    async with _client(tmp_path) as (client, rt):
+    async with _client(runtime_ws) as (client, rt):
         await _create_task(
             client,
             "ws-task",
             conditions=[{"kind": "file_exists", "path": "report.md"}],
         )
         rt.unified_tasks.bind_task_workspace("ws-task", task_ws)
+        denied = await client.post("/tasks/ws-task/reverify", json={})
+        assert denied.status_code == 409
+        assert denied.json()["detail"]["code"] == "TASK_WORKSPACE_UNRESOLVED"
+        rt.add_workspace(task_ws)
         # 默认工作区有文件、任务工作区没有 → 不得误判通过。
+        assert rt.settings.workspace == runtime_ws != task_ws
         (runtime_ws / "report.md").write_text("wrong workspace", encoding="utf-8")
         failed = await client.post("/tasks/ws-task/reverify", json={})
         assert failed.status_code == 200
@@ -292,7 +302,10 @@ async def test_reverify_rejects_when_primary_session_cannot_be_opened(tmp_path: 
         rt.unified_tasks.bind_session("orphan-session", "missing-session-id")
         # 默认工作区放一份能通过验收的文件：修复前会借此把任务误判为已完成。
         (tmp_path / "report.md").write_text("wrong workspace", encoding="utf-8")
-        response = await client.post("/tasks/orphan-session/reverify", json={})
+        assert (await client.post("/tasks/orphan-session/reverify", json={})).status_code == 404
+        response = await client.post(
+            "/tasks/orphan-session/reverify", json={}, headers=LOCAL_CONTROL
+        )
         assert response.status_code == 409, response.text
         assert response.json()["detail"]["code"] == "TASK_WORKSPACE_UNRESOLVED"
         task = rt.unified_tasks.get("orphan-session")
@@ -314,7 +327,8 @@ async def test_reverify_rejects_when_primary_session_has_no_workspace(tmp_path: 
         )
         rt.unified_tasks.bind_session("cwdless-task", "cwdless-session")
         (tmp_path / "report.md").write_text("wrong workspace", encoding="utf-8")
-        response = await client.post("/tasks/cwdless-task/reverify", json={})
+        assert (await client.post("/tasks/cwdless-task/reverify", json={})).status_code == 404
+        response = await client.post("/tasks/cwdless-task/reverify", json={}, headers=LOCAL_CONTROL)
         assert response.status_code == 409, response.text
         assert response.json()["detail"]["code"] == "TASK_WORKSPACE_UNRESOLVED"
         task = rt.unified_tasks.get("cwdless-task")
@@ -333,6 +347,7 @@ async def test_reverify_uses_primary_session_workspace(tmp_path: Path) -> None:
             "session-ws-task",
             conditions=[{"kind": "file_exists", "path": "report.md"}],
         )
+        rt.add_workspace(session_ws)
         log = await rt.new_session(cwd=session_ws)
         rt.unified_tasks.bind_session("session-ws-task", log.meta.session_id)
         (session_ws / "report.md").write_text("delivered", encoding="utf-8")

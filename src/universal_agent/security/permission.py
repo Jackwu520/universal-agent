@@ -12,14 +12,16 @@
 
 from __future__ import annotations
 
-from collections.abc import Sequence
+from collections.abc import Mapping, Sequence
 from dataclasses import dataclass
+from datetime import datetime
 from enum import StrEnum
 from fnmatch import fnmatchcase
-from typing import Any, Protocol
+from typing import Any, Literal, Protocol
 
 from pydantic import Field
 
+from universal_agent.kernel.task import TaskOperationMode
 from universal_agent.model.types import StrictModel
 
 
@@ -34,6 +36,43 @@ class DangerLevel(StrEnum):
     WRITE = "write"
     EXEC = "exec"
     DESTRUCTIVE = "destructive"
+
+
+# 任务档位只做减法，不用 PermissionMode.ALLOW 表达“受控执行”。按 ID 写回、
+# 环境修改、跨会话转发和外部工具均不隐式纳入；READ 使用参数细化后的有效等级。
+_TASK_FILE_EDIT_TOOLS = frozenset({"write_file", "edit_file", "propose_patch"})
+_TASK_EXECUTION_TOOLS = frozenset({"shell", "exec_argv"})
+
+
+def task_operation_block_reason(
+    mode: TaskOperationMode,
+    tool: str,
+    danger: DangerLevel,
+    *,
+    builtin: bool,
+) -> str | None:
+    """任务操作集合与既有系统策略取交集；此函数从不授予权限。"""
+    try:
+        mode = TaskOperationMode(mode)
+    except (ValueError, TypeError):
+        return "unknown task operation mode"
+    if not builtin:
+        return "task operation scope does not include external tools"
+    if danger is DangerLevel.READ:
+        return None
+    if mode is not TaskOperationMode.READ_ONLY:
+        if tool in _TASK_FILE_EDIT_TOOLS and danger is DangerLevel.WRITE:
+            return None
+        # task 是受约束委派，不是宿主进程执行；子任务必须继承同一上限和目录。
+        if tool == "task" and danger is DangerLevel.EXEC:
+            return None
+    if (
+        mode is TaskOperationMode.CONTROLLED_EXECUTION
+        and tool in _TASK_EXECUTION_TOOLS
+        and danger is DangerLevel.EXEC
+    ):
+        return None
+    return f"task operation mode {mode.value} does not permit {tool} ({danger.value})"
 
 
 class PermissionMode(StrEnum):
@@ -154,11 +193,21 @@ class ApprovalRequest(StrictModel):
     risk: str | None = None
     task_id: str | None = None
     grant_id: str | None = None
+    # 由执行通道注入，不能从工具参数或用户填写的命令反推。
+    execution_root: str | None = None
+    source_member: str | None = None
+    source_session_id: str | None = None
+    schedule_trigger_id: str | None = Field(default=None, min_length=1)
+    wait_until: datetime | None = None
+    # 单调时钟仅本进程用于区分执行器超时与一般协程取消，绝不落盘。
+    wait_deadline: float | None = Field(default=None, exclude=True)
 
 
 class ApprovalOutcome(StrictModel):
     approved: bool
     note: str | None = None
+    # 不可执行并不一定是用户拒绝。旧审批器只给布尔值时仍沿用原语义。
+    blocked_by: Literal["expired", "unconfirmed", "cancelled"] | None = None
 
 
 class Approver(Protocol):
@@ -197,6 +246,12 @@ class Policy:
     def peek(self, tool: str, arguments: dict[str, Any], danger: DangerLevel) -> Decision:
         """只读预判：用于同批次并行可行性判断，不得消耗次数或写审计。"""
         return self.check(tool, arguments, danger)
+
+    def operation_block_reason(
+        self, tool: str, arguments: Mapping[str, Any], danger: DangerLevel
+    ) -> str | None:
+        """钩子前的纯收窄检查；无正式任务的基类保持既有行为。"""
+        return None
 
     def task_execution_block_reason(self, task_id: str | None, session_id: str) -> str | None:
         """执行前按显式 task_id 查终态（CANCELLED/ARCHIVED）。

@@ -21,6 +21,7 @@ from universal_agent.scheduler.contracts import (
     initial_next_fire,
     next_future_after,
     plan_due,
+    resolve_local_time,
 )
 from universal_agent.scheduler.cron import CronError, next_cron_after, parse_cron
 from universal_agent.scheduler.engine import UnifiedScheduler
@@ -58,8 +59,13 @@ def _engine(tmp_path: Path, clock: FrozenClock) -> UnifiedScheduler:
 
 
 def _ctx(engine: UnifiedScheduler) -> tuple[dict[str, ToolDefinition], ToolContext]:
+    async def root(source: str, target: str) -> str | None:
+        return "project-A" if source == "s_main" and target in ("s_main", "s_other") else None
+
     tools = {tool.name: tool for tool in build_schedule_tools()}
-    return tools, ToolContext(session_id="s_main", turn=0, step=0, services={"scheduler": engine})
+    return tools, ToolContext(
+        session_id="s_main", turn=0, step=0, services={"scheduler": engine, "schedule_root": root}
+    )
 
 
 # ---------------------------------------------------------------- cron 解析
@@ -195,6 +201,62 @@ def test_cron_plan_due_coalesces_missed_occurrences() -> None:
     assert plan.complete is False
 
 
+@pytest.mark.parametrize("policy", list(MissedPolicy))
+def test_cron_after_long_outage_keeps_newest_window(policy: MissedPolicy) -> None:
+    now = BASE + timedelta(minutes=1500)
+    schedule = _schedule(
+        ScheduleTiming(type=ScheduleType.CRON, cron="* * * * *"),
+        next_fire_at=BASE,
+        missed_policy=policy,
+        missed_grace_seconds=0,
+    )
+    plan = plan_due(schedule, now)
+    expected = [now]
+    if policy is MissedPolicy.CATCH_UP:
+        expected = [now - timedelta(minutes=2), now - timedelta(minutes=1), now]
+    assert [row.scheduled_for for row in plan.occurrences] == expected
+    assert plan.next_fire_at == now + timedelta(minutes=1)
+
+
+def test_cron_dst_gap_and_fold_are_single_real_instants() -> None:
+    gap = datetime(2026, 3, 8, 7, tzinfo=UTC)
+    zone = "America/New_York"
+    only_gap = _schedule(
+        ScheduleTiming(type=ScheduleType.CRON, cron="30 2 * * *"), timezone=zone, next_fire_at=gap
+    )
+    assert initial_next_fire(only_gap, now=gap) == gap
+    assert [t.scheduled_for for t in plan_due(only_gap, gap).occurrences] == [gap]
+    several = _schedule(
+        ScheduleTiming(type=ScheduleType.CRON, cron="0,30 2,3 * * *"),
+        timezone=zone,
+        next_fire_at=gap,
+        missed_policy=MissedPolicy.CATCH_UP,
+    )
+    assert [t.scheduled_for for t in plan_due(several, gap).occurrences] == [gap]
+    early = datetime(2026, 11, 1, 5, 30, tzinfo=UTC)
+    fold = _schedule(
+        ScheduleTiming(type=ScheduleType.CRON, cron="30 1 * * *"), timezone=zone, next_fire_at=early
+    )
+    plan = plan_due(fold, early + timedelta(minutes=35))
+    assert [t.scheduled_for for t in plan.occurrences] == [early]
+    assert plan.next_fire_at == datetime(2026, 11, 2, 6, 30, tzinfo=UTC)
+
+
+def test_cron_cross_date_gap_uses_original_nominal_day() -> None:
+    zone = "Pacific/Apia"
+    gap = datetime(2011, 12, 30, 10, tzinfo=UTC)
+    schedule = _schedule(
+        ScheduleTiming(type=ScheduleType.CRON, cron="30 23 30 12 *"),
+        timezone=zone,
+        next_fire_at=gap,
+    )
+    assert initial_next_fire(schedule, now=gap - timedelta(minutes=1)) == gap
+    assert initial_next_fire(schedule, now=gap) == gap
+    plan = plan_due(schedule, gap)
+    assert [item.scheduled_for for item in plan.occurrences] == [gap]
+    assert plan.next_fire_at == resolve_local_time(zone, gap.date().replace(year=2012), 23, 30)
+
+
 # ---------------------------------------------------------------- schedule_* 工具
 
 
@@ -221,6 +283,11 @@ async def test_schedule_create_once_and_list(tmp_path: Path) -> None:
     assert schedule.timing.type is ScheduleType.ONE_SHOT
     assert schedule.payload["prompt"] == "提醒我喝水"
     assert schedule.payload["session_id"] == "s_main"
+    assert tools["schedule_create"].always_confirm
+    assert (
+        schedule.payload["created_by"] == "s_main"
+        and schedule.payload["execution_root"] == "project-A"
+    )
     assert schedule.payload["new_session"] is False
 
     listed = await tools["schedule_list"].handler(ctx, tools["schedule_list"].args_model())
@@ -229,6 +296,33 @@ async def test_schedule_create_once_and_list(tmp_path: Path) -> None:
     assert item["name"] == "喝水提醒"
     assert item["status"] == "active"
     assert "喝水提醒" in listed.content
+
+
+@pytest.mark.asyncio
+async def test_schedule_tools_require_verified_origin_and_bound_target(tmp_path: Path) -> None:
+    engine = _engine(tmp_path, FrozenClock(start=BASE))
+    tools, ctx = _ctx(engine)
+    create = tools["schedule_create"]
+    missing = ToolContext(session_id="s_main", turn=0, step=0, services={"scheduler": engine})
+    args = {"name": "test", "prompt": "report", "kind": "once", "delay_minutes": 2}
+    assert (await create.handler(missing, create.args_model(**args))).is_error
+    assert (await create.handler(ctx, create.args_model(**args, session_id="s_unknown"))).is_error
+    assert (
+        await create.handler(ctx, create.args_model(**args, session_id="s_other", new_session=True))
+    ).is_error
+    assert not engine.list_schedules()
+    made = await create.handler(ctx, create.args_model(**args, execution_root="forged"))
+    sid = made.value["id"]
+    assert engine.get_schedule(sid).payload["execution_root"] == "project-A"
+    other = ToolContext(session_id="s_other", turn=0, step=0, services=ctx.services)
+    for bad in (other, missing):
+        listing = tools["schedule_list"]
+        assert (await listing.handler(bad, listing.args_model())).value["count"] == 0
+        toggle = tools["schedule_toggle"]
+        assert (await toggle.handler(bad, toggle.args_model(id=sid, enabled=False))).is_error
+        delete = tools["schedule_delete"]
+        assert (await delete.handler(bad, delete.args_model(id=sid))).is_error
+    assert engine.get_schedule(sid).status is ScheduleStatus.ACTIVE
 
 
 @pytest.mark.asyncio

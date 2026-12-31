@@ -19,6 +19,7 @@ import json
 import logging
 import os
 import shutil
+import sys
 import tempfile
 import time
 import weakref
@@ -35,6 +36,7 @@ from pydantic import ValidationError
 from universal_agent.agent.loop import (
     Agent,
     AgentConfig,
+    TurnResult,
 )
 from universal_agent.bootstrap.authorization_wiring import UnifiedApprovalBroker
 from universal_agent.bootstrap.default_tools import build_default_tools
@@ -124,6 +126,7 @@ from universal_agent.mcp.client import (
     check_mcp_dependencies,
     load_mcp_server,
 )
+from universal_agent.mcp.install import LocalPluginInstaller
 from universal_agent.memory.cognition import build_cognition_tools
 from universal_agent.memory.preferences import build_preference_tools
 from universal_agent.memory.scope import MemoryScope
@@ -183,6 +186,8 @@ from universal_agent.security.permission import (
     PermissionMode,
 )
 from universal_agent.security.service import AuthorizationService
+from universal_agent.session.events import SessionEventType
+from universal_agent.session.goal import fold_goal
 from universal_agent.session.log import SessionLog
 from universal_agent.session.repair import (
     repair,
@@ -233,6 +238,7 @@ from universal_agent.tool.registry import (
 )
 from universal_agent.tool.spill import SpillStore
 from universal_agent.tool.types import (
+    ToolContext,
     ToolDefinition,
 )
 from universal_agent.voice.service import VoiceService
@@ -600,6 +606,9 @@ class Runtime(RuntimeSupport):
         # 常驻 Agent 时由它注入，在目标会话锁内复用常驻 log/agent；无钩子走
         # `send_session_message` 的锁内回退。工作区校验在 bootstrap 侧再做一遍。
         self.session_sender: Callable[[str, str, str], Awaitable[dict[str, Any]]] | None = None
+        self.scheduled_sender: (
+            Callable[[str, str, str, TriggerRecord], Awaitable[dict[str, Any]]] | None
+        ) = None
         # 运行中的子代理 Agent（子会话 id -> Agent）：`_make_spawner` 登记/清理，
         # `agent_send` 只对这里仍在跑的注入消息（Agent.steer）。
         self._live_subagents: dict[str, Agent] = {}
@@ -622,7 +631,11 @@ class Runtime(RuntimeSupport):
                 task_id, status, session_id=session_id
             )
         )
-        self.approvals = UnifiedApprovalBroker(self.authorization, tasks=self.unified_tasks)
+        from universal_agent.bootstrap.persistent import _proactive_claim_gate
+
+        self.approvals = UnifiedApprovalBroker(
+            self.authorization, tasks=self.unified_tasks, claim_block=_proactive_claim_gate(self)
+        )
         self._connectors = list(connectors)
         # 必须持有 MCP client 的引用：`ToolDefinition` 的 handler 是闭包，
         # client 被 GC 之后工具就全部变成 "is not running"，而报错会出现在
@@ -631,6 +644,8 @@ class Runtime(RuntimeSupport):
         self._mcp_records: dict[str, _McpServerRecord] = {rec.name: rec for rec in mcp_records}
         self._mcp_image_sink = mcp_image_sink
         self._runtime_closed = False
+        self._plugin_lock = asyncio.Lock()
+        self._plugin_installer = LocalPluginInstaller(settings.mcp_servers_file)
         # 唯一的清理任务：并发 close() 等待同一次清理；调用方取消等待不会取消它。
         self._close_task: asyncio.Task[None] | None = None
         # R11：运行期外部工具总开关。初始门仍是 settings.allow_external_tools（管理员
@@ -928,30 +943,160 @@ class Runtime(RuntimeSupport):
     def _spawn_notice_task(self, coro: Any) -> None:
         """在运行中的事件循环里起一个旁路任务并持有引用（没有循环时安全跳过）。"""
         try:
-            loop = asyncio.get_running_loop()
+            self._start_notice_task(coro)
         except RuntimeError:
             close = getattr(coro, "close", None)
             if callable(close):
                 close()
             return
-        task = loop.create_task(coro)
+
+    def _start_notice_task(self, coro: Any) -> asyncio.Task[None]:
+        task: asyncio.Task[None] = asyncio.get_running_loop().create_task(coro)
         self._notice_tasks.add(task)
         task.add_done_callback(self._notice_tasks.discard)
+        return task
 
-    async def _run_scheduled_prompt(
-        self, name: str, prompt: str, session_id: str | None, new_session: bool
-    ) -> None:
-        """调度到点：向目标会话（或新会话）投递 prompt 并运行一轮。"""
+    def _schedule_meta_matches(self, meta: SessionMeta | None, root: Path) -> bool:
+        if (
+            meta is None
+            or meta.kind != "chat"
+            or meta.readonly
+            or meta.agent_id
+            or meta.parent_session
+            or not meta.cwd
+            or Path(meta.cwd) != root
+        ):
+            return False
         try:
-            target = session_id
-            if new_session or not target:
-                log = await self.new_session(title=f"定时任务：{name}" if name else "定时任务")
-                target = str(log.session_id)
-            result = await self.send_session_message(target, prompt, from_session=target)
-            if not isinstance(result, dict) or not result.get("ok"):
-                await self.note_session(target, f"[定时任务] {prompt}", source="schedule")
-        except Exception:
-            _LOGGER.exception("scheduled prompt delivery failed (name=%s)", name)
+            self.ensure_session_workspace(str(meta.session_id), meta, rebind=False)
+        except (WorkspaceBindingError, OSError, ValueError, RuntimeError):
+            return False
+        return True
+
+    def _schedule_access(self, source: str, target: str) -> bool:
+        auth = self.authorization
+        return bool(
+            not self._runtime_closed
+            and self.scheduled_sender is not None
+            and auth.access_available
+            and auth.owner_id
+            and not auth.emergency
+            and self.settings.permission is not PermissionMode.DENY
+            and all(
+                auth.owns_session(sid) and not auth.tool_execution_block_reason(sid)
+                for sid in {source, target}
+            )
+        )
+
+    async def schedule_root(self, source: str, target: str) -> str | None:
+        """创建与投递共用的真实根校验；无独占写者的 CLI 不接管定时执行。"""
+        if not source or not target or not self._schedule_access(source, target):
+            return None
+        try:
+            # 不能用列表内自报的 session_id 代替实际定址，错放的副本不是原会话。
+            metas = {sid: await self.store.read_meta(SessionId(sid)) for sid in {source, target}}
+        except (SessionError, OSError, ValueError):
+            return None
+        root = self.execution.workspace.root
+        if self._schedule_access(source, target) and all(
+            meta.session_id == sid and self._schedule_meta_matches(meta, root)
+            for sid, meta in metas.items()
+        ):
+            return str(root)
+        return None
+
+    def scheduled_current(self, log: SessionLog, trigger: TriggerRecord) -> bool:
+        """宿主已持来源与目标锁；入轮、等批、授权最终准入重用同一有效性判断。"""
+        sched = self.scheduler
+        target = str(log.session_id)
+        source = trigger.payload.get("created_by")
+        root = self.execution.workspace.root
+        # 与任务驱动相同，坏的最后一次变更不能回退到更老的目标或当作空会话。
+        change = next(
+            (e for e in reversed(log.events) if e.type is SessionEventType.GOAL_CHANGE), None
+        )
+        if change and change.data.get("operation") != "clear":
+            goal = fold_goal((change,))
+            if goal is None or not goal.id.strip() or goal.phase.value != "complete":
+                return False
+        return bool(
+            sched
+            and sched.prompt_running(trigger)
+            and sched.prompt_current(trigger)
+            and isinstance(source, str)
+            and source
+            and target == log.meta.session_id == trigger.delivery_session_id
+            and self._schedule_access(source, target)
+            and trigger.payload.get("execution_root") == str(root)
+            and self._schedule_meta_matches(log.meta, root)
+            and all(self.unified_tasks.current_for_session(sid) is None for sid in {source, target})
+            and self.unified_tasks.dispatch_for_session(target) is None
+        )
+
+    async def _run_scheduled_prompt(self, trigger: TriggerRecord) -> tuple[TriggerStatus, str]:
+        """只回报已认领实例的实际轮次结果；拒绝、忙或中断不得改投为会话注记。"""
+        payload = trigger.payload
+        prompt = payload.get("prompt")
+        if not isinstance(prompt, str) or not prompt.strip():
+            return TriggerStatus.FAILED, "missing_prompt"
+        source = payload.get("created_by")
+        target = payload.get("session_id")
+        if not isinstance(source, str) or not source or not isinstance(target, str) or not target:
+            return TriggerStatus.FAILED, "unbound_session"
+        sender = self.scheduled_sender
+        if sender is None:
+            return TriggerStatus.FAILED, "no_scheduled_host"
+        root = payload.get("execution_root")
+        if not isinstance(root, str) or not root:
+            return TriggerStatus.FAILED, "unbound_workspace"
+        if payload.get("new_session") is True and target != source:
+            return TriggerStatus.FAILED, "unbound_session"
+        if root != await self.schedule_root(source, target):
+            return TriggerStatus.FAILED, "workspace_mismatch"
+        scheduler = self.scheduler
+        if (
+            not scheduler
+            or not scheduler.prompt_running(trigger)
+            or not scheduler.prompt_current(trigger)
+            or trigger.delivery_session_id is not None
+        ):
+            return TriggerStatus.CANCELLED, "stale_trigger"
+        if any(self.unified_tasks.current_for_session(sid) is not None for sid in {source, target}):
+            return TriggerStatus.FAILED, "busy"
+        if payload.get("new_session") is True:
+            name = str(payload.get("name") or "")
+            log = await self.new_session(
+                title=f"定时任务：{name}" if name else "定时任务",
+                cwd=root,
+                personal=Path(root) == self.personal_workspace,
+            )
+            target = str(log.session_id)
+        bound = scheduler.bind_prompt_target(trigger, target)
+        if bound is None or self.scheduled_sender is not sender:
+            return TriggerStatus.CANCELLED, "stale_trigger"
+        result = await sender(target, prompt, source, bound)
+        if not result.get("ok"):
+            error = result.get("error")
+            if error in (
+                "busy",
+                "unavailable",
+                "not_found",
+                "readonly",
+                "workspace_mismatch",
+                "turn_tools_failed",
+            ):
+                return TriggerStatus.FAILED, str(error)
+            return TriggerStatus.FAILED, "delivery_unconfirmed"
+        if result.get("session_id") != target:
+            return TriggerStatus.FAILED, "delivery_unconfirmed"
+        reason = result.get("reason")
+        if reason == "completed":
+            return TriggerStatus.PROCESSED, "turn_completed"
+        if reason in ("aborted", "interrupted"):
+            return TriggerStatus.CANCELLED, "turn_interrupted"
+        if reason in ("blocked", "error", "max_tokens", "no_turn", "forked"):
+            return TriggerStatus.FAILED, f"turn_{reason}"
+        return TriggerStatus.FAILED, "delivery_unconfirmed"
 
     async def _run_timer_fired(self, timer: Any) -> None:
         """倒计时到点：唤醒发起会话；会话不可用时退回内部注记。"""
@@ -1868,6 +2013,8 @@ class Runtime(RuntimeSupport):
         # 浏览器运行时也在这里立即挂上，避免"已构造但尚未赋值"的失败窗口漏关。
         runtime.browser = browser_runtime
         cleanup.attach(lambda: runtime._close_runtime(close_llm=owns_llm))
+        for sid in runtime.authorization.deleting_sessions():
+            await runtime.reconcile_session_delete(sid)
         # P2-3：语音服务（构造轻量，不加载模型）+ 外部生成服务（按环境变量装配
         # provider；任务记录落 `<data_dir>/generated_jobs.json`）。工具经服务袋取用。
         runtime.voice = VoiceService(settings)
@@ -1940,58 +2087,21 @@ class Runtime(RuntimeSupport):
             on_fire=lambda timer: runtime._spawn_notice_task(runtime._run_timer_fired(timer)),
         )
         if scheduler is not None:
-            # P2-1：SCHEDULE 触发消费者——向指定/新会话注入 prompt；不阻塞调度 tick。
-            async def _cancel_schedule_after_resolve(schedule_id: str, trigger_id: str) -> None:
-                # 触发记录还在 PENDING 时直接 cancel_schedule 会把本次触发一起标成
-                # cancelled（引擎随后无法把它落成 PROCESSED）。等引擎把本次触发落定
-                # 终态后再取消调度。
-                for _ in range(500):
-                    record = await asyncio.to_thread(scheduler.get_trigger, trigger_id)
-                    if record is None or record.status is not TriggerStatus.PENDING:
-                        break
-                    await asyncio.sleep(0.01)
-                await asyncio.to_thread(scheduler.cancel_schedule, schedule_id)
 
             async def _consume_schedule_trigger(
                 trigger: TriggerRecord,
             ) -> tuple[TriggerStatus, str]:
-                payload = trigger.payload or {}
-                raw_prompt = payload.get("prompt")
-                if not isinstance(raw_prompt, str) or not raw_prompt.strip():
-                    return TriggerStatus.FAILED, "missing_prompt"
-                max_runs = payload.get("max_runs")
-                if isinstance(max_runs, int) and max_runs > 0 and trigger.fire_count > max_runs:
-                    if trigger.schedule_id:
-                        runtime._spawn_notice_task(
-                            _cancel_schedule_after_resolve(trigger.schedule_id, trigger.id)
-                        )
+                max_runs = trigger.payload.get("max_runs")
+                if type(max_runs) is int and max_runs > 0 and trigger.fire_count > max_runs:
                     return TriggerStatus.SKIPPED, "max_runs_reached"
-                raw_session = payload.get("session_id")
-                session_id = (
-                    raw_session.strip()
-                    if isinstance(raw_session, str) and raw_session.strip()
-                    else None
-                )
-                runtime._spawn_notice_task(
-                    runtime._run_scheduled_prompt(
-                        str(payload.get("name") or ""),
-                        raw_prompt,
-                        session_id,
-                        bool(payload.get("new_session")),
-                    )
-                )
-                if (
-                    isinstance(max_runs, int)
-                    and max_runs > 0
-                    and trigger.fire_count >= max_runs
-                    and trigger.schedule_id
-                ):
-                    runtime._spawn_notice_task(
-                        _cancel_schedule_after_resolve(trigger.schedule_id, trigger.id)
-                    )
-                return TriggerStatus.PROCESSED, "prompt_queued"
+                return await runtime._run_scheduled_prompt(trigger)
 
-            scheduler.register_consumer(ScheduleKind.SCHEDULE, _consume_schedule_trigger)
+            scheduler.register_consumer(
+                ScheduleKind.SCHEDULE,
+                _consume_schedule_trigger,
+                spawn_prompt=runtime._start_notice_task,
+                require_prompt_root=True,
+            )
         return runtime
 
     # ——— 运行时能力开关 ———
@@ -2421,6 +2531,90 @@ class Runtime(RuntimeSupport):
         self._save_user_workspaces()
         return self._workspace_option(candidate)
 
+    async def delete_workspace(self, raw: str, *, confirm_path: str) -> None:
+        """永久删除已登记工作区；旧 hide API 仍只隐藏，绝不升级为破坏性操作。
+
+        所有 await 均在最终路径校验之前；校验到 rmtree 之间不让出事件循环，
+        避免本进程在最终检查后切换执行根。失败时保留登记，供用户检查/重试。
+        """
+        sessions = await self.list_sessions()
+        self._delete_workspace_directory(raw, confirm_path=confirm_path, sessions=sessions)
+
+    def _delete_workspace_directory(
+        self, raw: str, *, confirm_path: str, sessions: Sequence[SessionMeta]
+    ) -> None:
+        """校验与删除的同步临界段；不在这期间允许会话切换执行根。"""
+        text = raw.strip()
+        supplied = Path(text).expanduser()
+        if not text or not supplied.is_absolute():
+            raise ConfigError("删除工作区必须指定完整的绝对路径")
+        candidate = supplied.resolve()
+        if not confirm_path.strip() or Path(confirm_path) != candidate:
+            raise ConfigError("删除确认路径与工作区完整路径不一致")
+        # 不接受链接或 junction 别名；不能把用户确认的目录替换成链接目标。
+        if any(path.is_symlink() or path.is_junction() for path in (supplied, *supplied.parents)):
+            raise ConfigError("不能通过符号链接或目录联接删除工作区，请使用实际路径")
+        registered = self._workspace_allowlist | self._user_workspaces
+        if candidate not in registered:
+            raise ConfigError("只能删除已登记的工作区")
+        current = self.settings.workspace.resolve()
+        if current.is_relative_to(candidate):
+            raise ConfigError("不能删除当前执行根或它的上级目录，请先切换工作区")
+        protected = [
+            Path.home(),
+            Path.cwd(),
+            Path(__file__),
+            Path(sys.executable),
+            self.settings.data_dir,
+            self.settings.skills_dir,
+            self.settings.memory_file,
+            self.personal_workspace,
+        ]
+        protected_trees = [
+            self.settings.data_dir,
+            self.settings.skills_dir,
+            Path(__file__).resolve().parents[1],
+            Path(sys.prefix),
+        ]
+        protected_trees.extend(
+            Path(value)
+            for key in ("SystemRoot", "ProgramFiles", "ProgramFiles(x86)", "ProgramData")
+            if (value := os.environ.get(key))
+        )
+        protected.extend(protected_trees)
+        if any(candidate.is_relative_to(path.resolve()) for path in protected_trees):
+            raise ConfigError("不能删除系统、应用或运行数据目录内的内容")
+        if candidate == Path(candidate.anchor) or any(
+            path.resolve().is_relative_to(candidate) for path in protected
+        ):
+            raise ConfigError("不能删除用户主目录、系统目录、应用目录或运行数据所在目录")
+        if self.worktrees is not None and self.worktrees.is_internal_path(candidate):
+            raise ConfigError("不能直接删除内部工作树，请通过对应会话管理")
+        if any(path != candidate and path.is_relative_to(candidate) for path in registered):
+            raise ConfigError("此目录包含其他已登记工作区，请先处理子工作区")
+        if any(
+            not meta.personal and meta.cwd and Path(meta.cwd).resolve().is_relative_to(candidate)
+            for meta in sessions
+        ):
+            raise ConfigError("工作区仍被会话使用，请先取消挂载或移除相关协作/会话")
+        if self.worktrees is not None and any(
+            Path(str(item["source_workspace"])).resolve().is_relative_to(candidate)
+            for item in self.worktrees.list_active()
+            if item.get("source_workspace")
+        ):
+            raise ConfigError("工作区仍有关联的独立工作树，请先处理相关会话")
+        if not candidate.is_dir():
+            raise ConfigError(f"工作区目录不存在或不是文件夹：{candidate}")
+        try:
+            shutil.rmtree(candidate)
+        except OSError as exc:
+            raise ConfigError(f"删除失败，登记已保留（部分文件可能已删除）：{exc}") from exc
+        self._user_workspaces.discard(candidate)
+        self._hidden_workspaces.discard(candidate)
+        self._workspace_allowlist = frozenset(self._workspace_allowlist - {candidate})
+        self._memory_file_by_workspace.pop(candidate, None)
+        self._save_user_workspaces()
+
     def restore_workspaces(self, paths: list[str] | None = None) -> list[dict[str, Any]]:
         """恢复隐藏候选；`paths` 为空/None 表示全部恢复。"""
         if not paths:
@@ -2566,6 +2760,19 @@ class Runtime(RuntimeSupport):
             or self._is_managed_root(candidate)
         )
 
+    def workspace_accessible(self, root: Path) -> bool:
+        """只接受仍指向已授权位置的实际目录；当前根也不享有永久豁免。"""
+        return (
+            root.is_dir()
+            and root.resolve() == root
+            and (root == self.personal_workspace or self._workspace_allowed(root))
+        )
+
+    @property
+    def tool_attachment_root(self) -> Path | None:
+        """截图生产者启动时即已固定的目录，独立于会话的聊天上传目录。"""
+        return self._attachments.root if self._attachments is not None else None
+
     def ensure_session_workspace(
         self,
         session_id: str,
@@ -2597,6 +2804,8 @@ class Runtime(RuntimeSupport):
                 "该 Git 工作树属于其他会话，请使用原会话继续开发",
             )
         if expected == current:
+            if not self.workspace_accessible(expected):
+                raise WorkspaceBindingError("WORKSPACE_MISMATCH", "当前目录已失效或不再允许访问")
             return False
         if not rebind:
             raise WorkspaceBindingError(
@@ -2819,6 +3028,117 @@ class Runtime(RuntimeSupport):
         return next(item for item in self.world_status() if item["name"] == name)
 
     # —— MCP 两阶段开关 / 热切换 ——
+
+    def local_plugins(self) -> list[dict[str, Any]]:
+        result = self._plugin_installer.list()
+        for plugin in result:
+            record = self._mcp_records.get(plugin["server_name"])
+            plugin["runtime"] = self.mcp_server_status(record.name) if record else None
+        return result
+
+    def preview_local_plugin(self, source: str) -> dict[str, Any]:
+        return self._plugin_installer.preview(source)
+
+    async def install_local_plugin(self, source: str, *, trusted: bool) -> dict[str, Any]:
+        async with self._plugin_lock:
+            if self._runtime_closed:
+                raise ValueError("Runtime 已关闭")
+            plugin = await self._plugin_installer.install(source, trusted=trusted)
+            _, _, raw = self._plugin_installer.installed(plugin["id"])
+            spec = McpServerSpec.model_validate(raw)
+            record = _McpServerRecord(name=spec.name, world_name=f"mcp:{spec.name}", spec=spec)
+            self._mcp_records[spec.name] = record
+            self.worlds[record.world_name] = _mcp_group(
+                record.world_name, "已安装，尚未启用", available=True
+            )
+            status = await self.set_mcp_server_enabled(spec.name, True)
+            return {**plugin, "runtime": status}
+
+    async def uninstall_local_plugin(self, plugin_id: str) -> dict[str, Any]:
+        async with self._plugin_lock:
+            if self._runtime_closed:
+                raise ValueError("Runtime 已关闭")
+            _, _, raw = self._plugin_installer.installed(plugin_id)
+            record = self._mcp_records.get(raw["name"])
+            if record:
+                # Revoke configuration admission before awaiting drain; queued enables
+                # recheck both identity and configuration under the same record lock.
+                spec = record.spec
+                if spec:
+                    record.spec = spec.model_copy(update={"enabled": False})
+                try:
+                    await self.set_mcp_server_enabled(record.name, False)
+                except BaseException:
+                    record.spec = spec
+                    raise
+            # No await between deregistration and detaching the runtime record.
+            try:
+                result = self._plugin_installer.uninstall(plugin_id)
+            except BaseException:
+                if record:
+                    record.spec = spec
+                raise
+            if record:
+                self._mcp_records.pop(record.name, None)
+                self.worlds.pop(record.world_name, None)
+                self._external_mcp_suspended.pop(record.name, None)
+                self._save_world_state()
+            return result
+
+    def local_plugin_panel(self, plugin_id: str) -> str:
+        manifest, source, _ = self._plugin_installer.installed(plugin_id)
+        if not manifest.panel:
+            raise KeyError("该插件没有管理界面")
+        panel = source / manifest.panel
+        if panel.is_symlink() or panel.is_junction() or panel.stat().st_size > 1024 * 1024:
+            raise ValueError("插件界面无效或过大")
+        return panel.read_text(encoding="utf-8-sig")
+
+    async def call_local_plugin_panel(
+        self, plugin_id: str, tool: str, arguments: dict[str, Any]
+    ) -> dict[str, Any]:
+        """Explicit admin UI actions, not model tool calls. Reuse MCP validation/URI guards.
+
+        The opaque-origin iframe cannot access host cookies/network; only declared
+        panel tools are bridged, and both external-tool gates remain authoritative.
+        """
+        from universal_agent.mcp.client import build_tool_definitions
+
+        manifest, _, raw = self._plugin_installer.installed(plugin_id)
+        if tool not in manifest.panel_tools:
+            raise ValueError("插件未声明该界面操作")
+        record = self._resolve_mcp_record(raw["name"])
+        async with record.lock:
+
+            def admitted() -> bool:
+                return bool(
+                    self._mcp_records.get(record.name) is record
+                    and not self._runtime_closed
+                    and record.enabled
+                    and self.external_tools_enabled
+                    and record.spec
+                    and record.spec.enabled
+                )
+
+            if not admitted() or record.client is None:
+                raise ValueError("插件未启用，或外部工具总开关关闭")
+            infos = [info for info in await record.client.list_tools() if info.name == tool]
+            definitions = build_tool_definitions(
+                record.client,
+                infos,
+                admission_check=admitted,
+                allowed_uri_roots=record.spec.allowed_uri_roots if record.spec else (),
+                allow_remote_uris=False,
+                timeout_s=120,
+            )
+            if len(definitions) != 1:
+                raise ValueError("插件操作不存在或参数契约无效")
+            definition = definitions[0]
+            args = definition.args_model.model_validate(arguments)
+            outcome = await definition.handler(
+                ToolContext(session_id="plugin-panel", turn=0, step=0), args
+            )
+            return {"text": outcome.content, "is_error": outcome.is_error}
 
     def _resolve_mcp_record(self, name: str) -> _McpServerRecord:
         record = self._mcp_records.get(name)
@@ -3172,8 +3492,9 @@ class Runtime(RuntimeSupport):
         participants: Sequence[Any] | None = None,
         routing: str = "mention",
         turn_budget: int | None = None,
+        bind_owner: bool = False,
     ) -> SessionLog:
-        return await SessionLog.create(
+        log = await SessionLog.create(
             self.store,
             self.clock,
             session_id=new_session_id(self.clock.now()),
@@ -3189,9 +3510,24 @@ class Runtime(RuntimeSupport):
             routing=routing,
             turn_budget=turn_budget,
         )
+        # 只绑定新建记录。未初始化身份的独立 CLI 不改变磁盘布局；子会话不可
+        # 将未绑定的历史父会话带入设备侧。授权写失败时保留原会话但设备不可见。
+        if (bind_owner or self.authorization.owner_id) and (
+            not parent_session or self.authorization.owns_session(parent_session)
+        ):
+            await self.authorization.bind_created(session_id=log.meta.session_id)
+        return log
 
     async def open_session(self, session_id: str) -> SessionLog:
         return await SessionLog.load(self.store, self.clock, SessionId(session_id))
+
+    async def reconcile_session_delete(self, session_id: str) -> None:
+        """只对账未收尾的删除，不重放删除，也不从目录认领任何新记录。"""
+        if session_id not in self.authorization.deleting_sessions():
+            return
+        removed = await self.store.deletion_outcome(SessionId(session_id))
+        if removed is not None:
+            await self.authorization.finish_session_delete(session_id, removed=removed)
 
     async def note_session(self, session_id: str, text: str, *, source: str = "reminder") -> bool:
         """往会话追加一条内部注记（`developer/message`）；返回是否成功写入。
@@ -3270,14 +3606,44 @@ class Runtime(RuntimeSupport):
             except (FileNotFoundError, SessionError, ValueError, OSError):
                 return {"ok": False, "error": "not_found"}
             agent = self.agent(log)
-            agent.send(text)
-            result = await agent.run_turn()
+            ran, result = await self._run_session_message_turn(log, agent, text)
+            if not ran:
+                return {"ok": False, "error": "task_dispatch_refused"}
             return {
                 "ok": True,
                 "session_id": target_session,
                 "reason": str(result.reason) if result is not None else "no_turn",
                 "text": (result.text if result is not None else "")[:500],
             }
+
+    async def _run_session_message_turn(
+        self, log: SessionLog, agent: Agent, text: str
+    ) -> tuple[bool, TurnResult | None]:
+        """宿主持会话锁后调用；API/CLI 投递共用正式任务的预占、认领和结算。"""
+        from universal_agent.bootstrap.persistent import _proactive_claim_gate
+        from universal_agent.task.rounds import dispatch_unified_turn
+
+        task = self.unified_tasks.dispatch_for_session(str(log.session_id))
+        if task is None:
+            agent.send(text)
+            return True, await agent.run_turn()
+        result: TurnResult | None = None
+
+        async def capture_result(value: TurnResult | None) -> None:
+            nonlocal result
+            result = value
+
+        report = await dispatch_unified_turn(
+            runtime=self,
+            log=log,
+            agent=agent,
+            task=task,
+            action="dispatch_session_message",
+            message=text,
+            after_turn=capture_result,
+            claim_block=_proactive_claim_gate(self),
+        )
+        return report.ran, result
 
     async def resume_session(self, session_id: str) -> SessionLog:
         """打开会话并**接管写入权**：先把上一个进程留下的半开现场修好。
@@ -3331,6 +3697,7 @@ class Runtime(RuntimeSupport):
         max_chars_override: int | None = None,
         is_subagent: bool = False,
         orchestration_dispatch: Mapping[str, object] | None = None,
+        scheduled: TriggerRecord | None = None,
     ) -> Agent:
         spec = resolve(profile)
         executor, services, cfg = self._turn_deps(
@@ -3349,6 +3716,7 @@ class Runtime(RuntimeSupport):
             max_chars_override=max_chars_override,
             is_subagent=is_subagent,
             orchestration_dispatch=orchestration_dispatch,
+            scheduled=scheduled,
         )
         created = Agent(
             log=log,
@@ -3471,6 +3839,7 @@ class Runtime(RuntimeSupport):
         background: bool = False,
         subject: str | None = None,
         orchestration_dispatch: Mapping[str, object] | None = None,
+        scheduled: TriggerRecord | None = None,
     ) -> None:
         """给常驻 Agent 换上**这一次请求**的参数。
 
@@ -3491,6 +3860,7 @@ class Runtime(RuntimeSupport):
             background=background,
             subject=subject,
             orchestration_dispatch=orchestration_dispatch,
+            scheduled=scheduled,
         )
         # `llm=self.llm`：`reload_llm()` 换掉的是 Runtime 持有的 registry 对象；
         # 不把新对象交给常驻 Agent，设置页改的模型/窗口对后续 turn 全都不生效。
@@ -3604,17 +3974,20 @@ class Runtime(RuntimeSupport):
         # set_mcp_server_enabled 各收一次、或切换刚创建新进程就没人收。
         # 注意：不能只从 `_mcp_clients` 摘除而忘记关闭——record 里的 client 必须
         # 进入待关闭清单，否则 `_mcp_clients` 已被摘空的子进程会泄漏到关闭之后。
-        closing_mcp_clients = list(self._mcp_clients)
-        for record in self._mcp_records.values():
-            async with record.lock:
-                client = record.client
-                record.client = None
-                record.enabled = False
-                if client is not None and all(
-                    existing is not client for existing in closing_mcp_clients
-                ):
-                    closing_mcp_clients.append(client)
-        self._mcp_clients.clear()
+        # Plugin install/uninstall also changes membership while awaiting record locks.
+        # Share its lock so shutdown cannot iterate a concurrently changing dictionary.
+        async with self._plugin_lock:
+            closing_mcp_clients = list(self._mcp_clients)
+            for record in self._mcp_records.values():
+                async with record.lock:
+                    client = record.client
+                    record.client = None
+                    record.enabled = False
+                    if client is not None and all(
+                        existing is not client for existing in closing_mcp_clients
+                    ):
+                        closing_mcp_clients.append(client)
+            self._mcp_clients.clear()
         # 统一生命周期最先停：先拒收新后台任务，再按阶段停止事件生产（提醒）→ 任务执行
         # （任务驱动）；尚无任务驱动登记的 Runtime 也没有额外动作，单轮 CLI 不会因此常驻。
         with contextlib.suppress(Exception):

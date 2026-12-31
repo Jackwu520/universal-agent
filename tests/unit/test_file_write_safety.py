@@ -19,7 +19,7 @@ import json
 import os
 import stat
 import threading
-from collections.abc import Callable
+from collections.abc import Callable, Iterator
 from pathlib import Path
 
 import pytest
@@ -35,6 +35,7 @@ from universal_agent.tool.definitions.files import (
 )
 from universal_agent.tool.execution.changes import (
     APPLIED,
+    FAILED,
     PENDING,
     ChangeError,
     ChangeJournal,
@@ -913,6 +914,81 @@ def _contended_replace(
 
     monkeypatch.setattr(kernel_fs.os, "replace", flaky_replace)
     return state
+
+
+def test_scheduled_write_requires_a_commit_guard(tmp_path: Path) -> None:
+    tools, journal, _, workspace = _setup(tmp_path)
+    ctx = ToolContext(session_id="s1", turn=1, step=1, services={"scheduled_prompt": True})
+    outcome = _run(tools["write_file"], ctx, WriteFileArgs(path="missing.txt", content="never"))
+    assert outcome.is_error and "缺少提交守卫" in outcome.content
+    assert not (workspace.root / "missing.txt").exists()
+    [record] = journal.list_records(session_id="s1", include_internal=True)
+    assert record.status == FAILED and not journal.list_records(session_id="s1")
+
+
+@pytest.mark.parametrize("tool", ["write_file", "edit_file"])
+@pytest.mark.parametrize("marker", [None, False, 1, "true"])
+def test_incomplete_scheduled_marker_never_falls_back_to_ordinary_write(
+    tmp_path: Path, tool: str, marker: object
+) -> None:
+    tools, journal, _, workspace = _setup(tmp_path)
+    target = workspace.root / "note.txt"
+    target.write_bytes(b"old")
+    _run(tools["read_file"], _ctx(), ReadFileArgs(path=target.name))
+
+    def unexpected(*args: object) -> None:
+        pytest.fail("incomplete scheduled marker reached the commit guard")
+
+    services: dict[str, object] = {"scheduled_commit": unexpected}
+    if marker is not None:
+        services["scheduled_prompt"] = marker
+    ctx = ToolContext(session_id="s1", turn=1, step=1, services=services)
+    args = (
+        WriteFileArgs(path=target.name, content="new")
+        if tool == "write_file"
+        else EditFileArgs(path=target.name, old_string="old", new_string="new")
+    )
+    result = _run(tools[tool], ctx, args)
+    assert result.is_error and "缺少提交守卫" in result.content
+    assert target.read_bytes() == b"old" and not list(workspace.root.glob("*.tmp.*"))
+    [record] = journal.list_records(session_id="s1", include_internal=True)
+    assert record.status == FAILED and not journal.list_records(session_id="s1")
+
+
+def test_commit_guard_is_rechecked_on_contention_without_retrying_a_denial(
+    tmp_path: Path, monkeypatch: pytest.MonkeyPatch
+) -> None:
+    tools, journal, _, workspace = _setup(tmp_path)
+    target = workspace.root / "note.txt"
+    target.write_bytes(b"old")
+    _run(tools["read_file"], _ctx(), ReadFileArgs(path="note.txt"))
+    calls: list[tuple[str, str, str]] = []
+    state = _contended_replace(monkeypatch, target)
+
+    @contextlib.contextmanager
+    def guard(
+        ctx: ToolContext, tool: str, path: str, verify_path: Callable[[], None]
+    ) -> Iterator[None]:
+        verify_path()
+        calls.append((ctx.session_id, tool, path))
+        if state["attempts"]:
+            raise PermissionError("expired on retry")
+        yield
+
+    ctx = ToolContext(
+        session_id="s1",
+        turn=1,
+        step=1,
+        services={"scheduled_prompt": True, "scheduled_commit": guard},
+    )
+    result = _run(
+        tools["edit_file"], ctx, EditFileArgs(path="note.txt", old_string="old", new_string="new")
+    )
+    assert result.is_error and "expired on retry" in result.content
+    assert state["attempts"] == 1 and calls == [("s1", "edit_file", "note.txt")] * 2
+    assert target.read_bytes() == b"old" and not list(workspace.root.glob("*.tmp.*"))
+    [record] = journal.list_records(session_id="s1", include_internal=True)
+    assert record.status == FAILED and not journal.list_records(session_id="s1")
 
 
 def test_atomic_write_rechecks_version_when_retry_target_modified(

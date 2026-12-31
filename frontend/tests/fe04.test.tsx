@@ -99,6 +99,29 @@ describe('ApprovalDialog（FE-04 审批元信息门控）', () => {
 })
 
 describe('NoticeCenter（FE-04 后端通知历史）', () => {
+  it('持久记录按反馈计数；审批先回会话，标记已读既不导航也不确认临时动态', () => {
+    const onAck = vi.fn()
+    const onOpenSession = vi.fn()
+    const onOpenTask = vi.fn()
+    const onMarkRead = vi.fn()
+    const item = { id: 'n1', created_at: '2026-12-30T05:00:00Z', source: 'approval',
+      type: 'approval_requested', title: '有待办', body: '请检查变更', task_id: 't1', session_id: 's1', feedback: { read: false } }
+    render(<NoticeCenter items={[]} inbox={[item, { ...item, id: 'n2', body: '另一条', feedback: { read: true } }]}
+      historyAvailable history={[{ id: 20, at: 1, source: 'task', type: 'task/changed', text: '临时活动' }]}
+      unread={9} onAck={onAck} onMarkRead={onMarkRead} onOpenSession={onOpenSession} onOpenTask={onOpenTask} />)
+    fireEvent.click(screen.getByRole('button', { name: '通知中心（1 条未读）' }))
+    expect(onAck).not.toHaveBeenCalled()
+    expect(screen.queryByText('临时活动')).toBeNull()
+    fireEvent.click(screen.getByRole('button', { name: '标为已读' }))
+    expect(onMarkRead).toHaveBeenCalledExactlyOnceWith('n1', true)
+    expect(onOpenSession).not.toHaveBeenCalled()
+    fireEvent.click(screen.getByRole('button', { name: /请检查变更.*打开会话/ }))
+    expect(onOpenSession).toHaveBeenCalledExactlyOnceWith('s1')
+    expect(onOpenTask).not.toHaveBeenCalled()
+    expect(onAck).not.toHaveBeenCalled()
+    expect(screen.queryByRole('dialog')).toBeNull()
+  })
+
   const history: NoticeHistoryItem[] = [
     {
       id: 1,

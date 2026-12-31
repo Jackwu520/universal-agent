@@ -12,9 +12,12 @@ from universal_agent.kernel.goal import (
 )
 from universal_agent.kernel.ids import ExternalModelName
 from universal_agent.kernel.task import (
+    DEFAULT_TASK_ROUNDS,
+    MAX_ROUND_INCREMENT,
     PlanMode,
     PlanStep,
     TaskCategory,
+    TaskOperationMode,
 )
 
 # FE 产品接口层（补齐新后端尚未覆盖的产品 API）
@@ -28,21 +31,30 @@ from universal_agent.security.permission import (
 )
 
 
+class PairDeviceRequest(BaseModel):
+    code: str = Field(min_length=1, max_length=128)
+    device_name: str = Field(min_length=1, max_length=60, pattern=r"^[^\x00-\x1f\x7f]+$")
+
+
 class CreateUnifiedTaskRequest(BaseModel):
     """用户/可信入口创建统一任务；权威验收条件只能从这里写入。"""
 
     task_id: str = Field(min_length=1, max_length=64)
     name: str = Field(min_length=1, max_length=240)
     objective: str = Field(min_length=1, max_length=2_000)
-    description: str = ""
+    description: str = Field(default="", max_length=2_000)
     category: TaskCategory = TaskCategory.IMMEDIATE
     priority: int = Field(default=50, ge=0, le=100)
-    requirements: list[str] = Field(default_factory=list)
-    constraints: list[str] = Field(default_factory=list)
-    deliverables: list[str] = Field(default_factory=list)
-    conditions: list[AcceptanceCondition] = Field(default_factory=list)
+    round_limit: int = Field(default=DEFAULT_TASK_ROUNDS, strict=True, ge=1, le=MAX_ROUND_INCREMENT)
+    operation_mode: TaskOperationMode = TaskOperationMode.READ_ONLY
+    requirements: list[str] = Field(default_factory=list, max_length=50)
+    constraints: list[str] = Field(default_factory=list, max_length=50)
+    deliverables: list[str] = Field(default_factory=list, max_length=50)
+    conditions: list[AcceptanceCondition] = Field(default_factory=list, max_length=20)
     authorization_ref: str | None = None
     session_id: str | None = None
+    # 只核对用户选中会话时看到的项目，绝不将请求中的目录作为实际工作区。
+    workspace_root: str | None = Field(default=None, min_length=1, max_length=1_000)
 
 
 class AmendUnifiedTaskRequest(BaseModel):
@@ -71,6 +83,11 @@ class BriefChangeDecisionRequest(BaseModel):
 
 class UnifiedTaskControlRequest(BaseModel):
     reason: str = ""
+
+
+class ExtendTaskBudgetRequest(BaseModel, extra="forbid"):
+    expected_revision: int = Field(strict=True, ge=1)
+    additional_rounds: int = Field(strict=True, ge=1, le=MAX_ROUND_INCREMENT)
 
 
 class UnifiedTaskAutonomyRequest(BaseModel):
@@ -301,6 +318,13 @@ class WorkspaceHideRequest(BaseModel):
     """从工作区候选列表隐藏一个目录；只改 UI 隐藏集合，不删登记或磁盘文件。"""
 
     path: str = Field(min_length=1, max_length=1_000)
+
+
+class WorkspaceDeleteRequest(BaseModel):
+    """显式、不可逆的磁盘删除；确认路径必须与目标完整路径一致。"""
+
+    path: str = Field(min_length=1, max_length=1_000)
+    confirm_path: str = Field(min_length=1, max_length=1_000)
 
 
 class WorkspaceRestoreRequest(BaseModel):
@@ -596,3 +620,16 @@ class QuestionAnswerRequest(BaseModel):
 
 class HeartbeatModeParseError(ValueError):
     """调度模式/策略/归属字面量非法。"""
+
+
+class LocalPluginSource(BaseModel):
+    path: str = Field(min_length=1, max_length=4096)
+
+
+class LocalPluginInstall(LocalPluginSource):
+    trusted: bool = False
+
+
+class LocalPluginCall(BaseModel):
+    tool: str = Field(min_length=1, max_length=100)
+    arguments: dict[str, Any] = Field(default_factory=dict)

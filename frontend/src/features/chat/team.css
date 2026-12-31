@@ -26,6 +26,20 @@
 .ut-cards button>span:last-child{font-size:12px;margin-top:auto;padding-top:12px}
 .ua-team .ut-recent{color:var(--ink);width:100%;border-bottom:1px solid var(--rule);padding:14px 8px;text-align:left;overflow-wrap:anywhere}
 .ut-recent small{margin-left:auto;max-width:40%;white-space:nowrap;overflow:hidden;text-overflow:ellipsis}
+.ut-recent-menu {
+  position:fixed;z-index:1000;box-sizing:border-box;width:196px;
+  max-width:calc(100vw - 16px);max-height:calc(100vh - 16px);overflow:auto;
+  padding:6px;border:1px solid var(--rule-2);border-radius:10px;
+  background:var(--surface);color:var(--ink);font-size:13px;box-shadow:0 12px 32px #173d2d26;
+}
+.ut-recent-menu__item {
+  display:flex;align-items:center;gap:8px;width:100%;padding:9px 10px;
+  border:0;border-radius:6px;background:transparent;color:inherit;font:inherit;text-align:left;cursor:pointer;
+}
+.ut-recent-menu__item:hover,.ut-recent-menu__item:focus-visible{background:var(--moss-soft)}
+.ut-recent-menu__item:focus-visible{outline:2px solid var(--moss);outline-offset:-2px}
+.ut-recent-menu__item--danger{color:var(--danger)}
+.ut-recent-menu__item--danger:hover,.ut-recent-menu__item--danger:focus-visible{background:color-mix(in srgb,var(--danger) 10%,transparent)}
 .newsession__group summary{cursor:pointer;color:var(--moss-ink);padding-block:6px}
 .main.ut-monitor-open {position:relative;flex-direction:row}
 .ua-res {font-variant-numeric:tabular-nums;background:var(--sunken);padding:0 16px 18px}

@@ -9,6 +9,7 @@ import { Sidebar } from '../src/features/chat/Sidebar'
 const mocks = vi.hoisted(() => ({
   workspaces: vi.fn(),
   hideWorkspace: vi.fn(),
+  deleteWorkspace: vi.fn(),
   restoreWorkspace: vi.fn(),
   worktrees: vi.fn(),
   addWorkspace: vi.fn(),
@@ -48,10 +49,11 @@ beforeEach(() => {
   for (const mock of Object.values(mocks)) mock.mockReset()
   mocks.workspaces.mockResolvedValue({ current: '/repo', options: OPTS, hidden: [] })
   mocks.worktrees.mockResolvedValue({ items: [] })
-  mocks.hideWorkspace.mockResolvedValue({
+  vi.spyOn(window, 'confirm').mockReturnValue(true)
+  mocks.deleteWorkspace.mockResolvedValue({
     current: '/repo',
     options: [OPTS[0]],
-    hidden: [OPTS[1]],
+    hidden: [],
   })
   mocks.restoreWorkspace.mockResolvedValue({
     current: '/repo',
@@ -60,8 +62,8 @@ beforeEach(() => {
   })
 })
 
-describe('SessionWorkspaceDialog 候选隐藏与恢复', () => {
-  it('右键候选行 → 二次确认 → 调用 hideWorkspace 并清除选中', async () => {
+describe('SessionWorkspaceDialog 工作区删除与旧隐藏项恢复', () => {
+  it('右键候选行 → 完整路径确认 → 删除目录并清除选中', async () => {
     const user = userEvent.setup()
     render(
       <SessionWorkspaceDialog
@@ -74,22 +76,22 @@ describe('SessionWorkspaceDialog 候选隐藏与恢复', () => {
     await user.click(row)
     fireEvent.contextMenu(row, { clientX: 120, clientY: 140 })
 
-    expect(screen.getByRole('menuitem', { name: '移除登记（不删磁盘）' })).toBeInTheDocument()
+    expect(screen.getByRole('menuitem', { name: '删除工作区' })).toBeInTheDocument()
     expect(screen.getByRole('menuitem', { name: '复制路径' })).toBeInTheDocument()
-    expect(screen.getByText(/只从列表隐藏，不删磁盘文件/)).toBeInTheDocument()
+    expect(screen.getByText(/永久删除目录及全部文件/)).toBeInTheDocument()
 
-    await user.click(screen.getByRole('menuitem', { name: '移除登记（不删磁盘）' }))
-    expect(screen.getByRole('menuitem', { name: '确认从列表隐藏？' })).toBeInTheDocument()
+    expect(mocks.deleteWorkspace).not.toHaveBeenCalled()
+    await user.click(screen.getByRole('menuitem', { name: '删除工作区' }))
+    expect(window.confirm).toHaveBeenCalledWith(expect.stringContaining('/extra'))
+    expect(window.confirm).toHaveBeenCalledWith(expect.stringContaining('无法撤销'))
+    await waitFor(() => expect(mocks.deleteWorkspace).toHaveBeenCalledWith('/extra'))
+    await waitFor(() => expect(screen.queryByRole('radio', { name: /extra/ })).not.toBeInTheDocument())
     expect(mocks.hideWorkspace).not.toHaveBeenCalled()
-
-    await user.click(screen.getByRole('menuitem', { name: '确认从列表隐藏？' }))
-    await waitFor(() => expect(mocks.hideWorkspace).toHaveBeenCalledWith('/extra'))
-    expect(screen.queryByRole('radio', { name: /extra/ })).not.toBeInTheDocument()
     expect(screen.getByRole('radio', { name: /repo/ })).toHaveAttribute('aria-checked', 'false')
-    expect(screen.getByRole('button', { name: '恢复已隐藏 1 项' })).toBeInTheDocument()
+    expect(screen.queryByRole('button', { name: /恢复已隐藏/ })).not.toBeInTheDocument()
   })
 
-  it('悬停 ⋮ 按钮触发同一菜单，并支持恢复全部隐藏项', async () => {
+  it('⋮ 按钮触发同一菜单，当前工作区不能删除，并支持恢复旧隐藏项', async () => {
     const user = userEvent.setup()
     mocks.workspaces.mockResolvedValue({
       current: '/repo',
@@ -104,13 +106,55 @@ describe('SessionWorkspaceDialog 候选隐藏与恢复', () => {
       />,
     )
     await user.click(await screen.findByRole('button', { name: '更多操作 repo' }))
-    expect(screen.getByRole('menuitem', { name: '移除登记（不删磁盘）' })).toBeInTheDocument()
+    expect(screen.getByRole('menuitem', { name: '删除工作区' })).toBeDisabled()
     await user.keyboard('{Escape}')
     expect(screen.queryByRole('menu')).not.toBeInTheDocument()
 
     await user.click(screen.getByRole('button', { name: '恢复已隐藏 1 项' }))
     await waitFor(() => expect(mocks.restoreWorkspace).toHaveBeenCalledWith())
     expect(await screen.findByRole('radio', { name: /extra/ })).toBeInTheDocument()
+  })
+
+  it('取消删除确认不调用接口，也不改变选中目录', async () => {
+    vi.mocked(window.confirm).mockReturnValue(false)
+    const user = userEvent.setup()
+    render(<SessionWorkspaceDialog currentPath={null} onClose={vi.fn()} onApply={vi.fn()} />)
+    const row = await screen.findByRole('radio', { name: /extra/ })
+    await user.click(row)
+    fireEvent.contextMenu(row)
+    await user.click(screen.getByRole('menuitem', { name: '删除工作区' }))
+    expect(mocks.deleteWorkspace).not.toHaveBeenCalled()
+    expect(row).toHaveAttribute('aria-checked', 'true')
+    expect(screen.queryByRole('menu')).not.toBeInTheDocument()
+  })
+
+  it('删除失败保留目录和选中状态，并显示服务端错误', async () => {
+    mocks.deleteWorkspace.mockRejectedValue(new Error('工作区仍被会话使用'))
+    const user = userEvent.setup()
+    render(<SessionWorkspaceDialog currentPath={null} onClose={vi.fn()} onApply={vi.fn()} />)
+    const row = await screen.findByRole('radio', { name: /extra/ })
+    await user.click(row)
+    fireEvent.contextMenu(row)
+    await user.click(screen.getByRole('menuitem', { name: '删除工作区' }))
+    expect(await screen.findByRole('alert')).toHaveTextContent('工作区仍被会话使用')
+    expect(row).toHaveAttribute('aria-checked', 'true')
+    expect(screen.getByRole('button', { name: '关闭工作区选择' })).toBeEnabled()
+  })
+
+  it('删除期间锁定选择和关闭操作，成功后再解锁', async () => {
+    let resolve!: (value: unknown) => void
+    mocks.deleteWorkspace.mockReturnValue(new Promise((done) => { resolve = done }))
+    const user = userEvent.setup()
+    const onClose = vi.fn()
+    render(<SessionWorkspaceDialog currentPath={null} onClose={onClose} onApply={vi.fn()} />)
+    fireEvent.contextMenu(await screen.findByRole('radio', { name: /extra/ }))
+    await user.click(screen.getByRole('menuitem', { name: '删除工作区' }))
+    expect(screen.getByRole('button', { name: '关闭工作区选择' })).toBeDisabled()
+    expect(screen.getByRole('radio', { name: /repo/ })).toBeDisabled()
+    await user.keyboard('{Escape}')
+    expect(onClose).not.toHaveBeenCalled()
+    resolve({ current: '/repo', options: [OPTS[0]], hidden: [] })
+    await waitFor(() => expect(screen.getByRole('button', { name: '关闭工作区选择' })).toBeEnabled())
   })
 })
 
@@ -174,5 +218,54 @@ describe('Sidebar 会话移出工作区归属', () => {
     )
     fireEvent.contextMenu(screen.getByText('测试群'), { clientX: 60, clientY: 80 })
     expect(screen.queryByRole('menuitem', { name: '移出工作区归属' })).not.toBeInTheDocument()
+  })
+})
+
+
+describe('工作区列表读取与恢复', () => {
+  it('读取失败不是空列表，可重试并保留手动路径入口', async () => {
+    const user = userEvent.setup()
+    mocks.workspaces.mockRejectedValueOnce(new Error('workspace list unavailable'))
+    render(<SessionWorkspaceDialog currentPath={null} onClose={vi.fn()} onApply={vi.fn()} />)
+    expect(await screen.findByRole('alert')).toHaveTextContent('workspace list unavailable')
+    expect(screen.queryByText(/还没有登记的工作区/)).not.toBeInTheDocument()
+    expect(screen.getByLabelText('手动输入工作区路径')).toBeEnabled()
+    let resolve!: (view: unknown) => void
+    mocks.workspaces.mockImplementationOnce(() => new Promise(done => { resolve = done }))
+    await user.click(screen.getByRole('button', { name: '重试读取工作区' }))
+    expect(screen.getByRole('button', { name: '正在重试读取工作区' })).toBeDisabled()
+    resolve({ current: '/repo', options: OPTS, hidden: [] })
+    expect(await screen.findByRole('radio', { name: /extra/ })).toBeInTheDocument()
+    expect(screen.queryByText('workspace list unavailable')).not.toBeInTheDocument()
+    expect(mocks.workspaces).toHaveBeenCalledTimes(2)
+  })
+
+  it('重新读取失败保留上次列表，而不是丢失已登记工作区', async () => {
+    const { rerender } = render(
+      <SessionWorkspaceDialog currentPath={null} onClose={vi.fn()} onApply={vi.fn()} />,
+    )
+    expect(await screen.findByRole('radio', { name: /extra/ })).toBeInTheDocument()
+    mocks.workspaces.mockRejectedValueOnce(new Error('temporary reload failure'))
+    rerender(<SessionWorkspaceDialog currentPath="/extra" onClose={vi.fn()} onApply={vi.fn()} />)
+    expect(await screen.findByRole('alert')).toHaveTextContent('temporary reload failure')
+    expect(screen.getByRole('radio', { name: /repo/ })).toBeInTheDocument()
+    expect(screen.getByRole('radio', { name: /extra/ })).toBeInTheDocument()
+    expect(screen.queryByText(/还没有登记的工作区/)).not.toBeInTheDocument()
+  })
+
+  it('旧读取失败不能覆盖新路径已成功加载的列表', async () => {
+    let reject!: (error: Error) => void
+    mocks.workspaces.mockImplementationOnce(() => new Promise((_resolve, fail) => { reject = fail }))
+    const { rerender } = render(
+      <SessionWorkspaceDialog currentPath={null} onClose={vi.fn()} onApply={vi.fn()} />,
+    )
+    await waitFor(() => expect(mocks.workspaces).toHaveBeenCalledTimes(1))
+    rerender(<SessionWorkspaceDialog currentPath="/repo" onClose={vi.fn()} onApply={vi.fn()} />)
+    expect(await screen.findByRole('radio', { name: /extra/ })).toBeInTheDocument()
+    reject(new Error('stale list failure'))
+    await waitFor(() => expect(mocks.workspaces).toHaveBeenCalledTimes(2))
+    expect(screen.queryByText('stale list failure')).not.toBeInTheDocument()
+    expect(screen.getByRole('radio', { name: /extra/ })).toBeInTheDocument()
+    expect(screen.queryByRole('alert')).not.toBeInTheDocument()
   })
 })

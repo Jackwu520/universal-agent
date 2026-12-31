@@ -1,6 +1,7 @@
 import { useEffect, useState } from 'react'
 
-import type { ApprovalRequest, JsonValue } from '../../core/contracts/types'
+import type { ApprovalRecordView, ApprovalRequest, JsonValue } from '../../core/contracts/types'
+import { canRememberApproval, isRecordApproval, type ApprovalCheck, type ApprovalRef } from '../../core/state/approval'
 import { formatBytes, formatClock } from '../../shared/format'
 import { Icon } from '../../shared/Icon'
 import { Modal } from '../../shared/Modal'
@@ -9,6 +10,83 @@ interface ApprovalDialogProps {
   request: ApprovalRequest
   queued: number
   onDecide: (approved: boolean, applyToSession: boolean) => void
+  check?: ApprovalCheck
+  legacyPhase?: ApprovalCheck['phase']
+  onCheckLegacy?: () => void
+  onRecheck?: (target: ApprovalRef) => void
+  onBrowse?: () => void
+  fromInbox?: boolean
+  notice?: string
+}
+
+interface ApprovalCenterProps {
+  rows: ApprovalRecordView[]
+  selected: string | null
+  loading: boolean
+  problem: string
+  notice: string
+  outstanding: ApprovalCheck[]
+  status: (item: ApprovalRecordView) => ApprovalCheck | undefined
+  select: (id: string | null) => void
+  submit: (target: ApprovalRecordView, approved: boolean) => void
+  recheck: (target: ApprovalRef) => void
+  refresh: () => void
+  close: () => void
+}
+
+function CheckStatus({ phase, id, recheck }: { phase: ApprovalCheck['phase']; id: string; recheck?: () => void }) {
+  return <div className="approval-check" role="status">
+    <span>{phase === 'saving' ? '正在提交决定…' : phase === 'checking' ? '正在核对审批结果…' : '决定尚未确认'} · {id}</span>
+    {phase === 'unknown' && recheck && <button type="button" className="btn btn--tiny"
+      onClick={recheck}>重新核对</button>}
+  </div>
+}
+
+function scopeText(item: ApprovalRequest) {
+  const args = item.arguments
+  const value = args.path ?? args.paths ?? args.target ?? args.resource ?? args.change_id ?? args.command
+  if (typeof value === 'string' && value.trim()) return value
+  if (Array.isArray(value) && value.length && value.every(part => typeof part === 'string')) return value.join('、')
+  return '未提供单一目标，请核对完整参数'
+}
+
+/** 中心只选择目标，实际决定仍使用同一个弹窗与同一条记录。 */
+export function ApprovalCenter({ rows, selected, loading, problem, notice, outstanding, status,
+  select, submit, recheck, refresh, close }: ApprovalCenterProps) {
+  const selectedRow = rows.find(item => item.id === selected)
+  if (selectedRow) return <ApprovalDialog key={selectedRow.id} request={selectedRow} queued={rows.length}
+    fromInbox notice={notice} check={status(selectedRow)} onRecheck={recheck}
+    onBrowse={() => select(null)} onDecide={approved => submit(selectedRow, approved)} />
+
+  return <Modal label="审批中心" onClose={close} className="approval-window">
+    <div className="dialog__head approval-heading">
+      <div><div className="dialog__title"><Icon name="list" />审批中心</div>
+        <div className="small faint">所有可见会话 · 每次决定仅对所选请求生效</div></div>
+      <button type="button" className="btn btn--ghost" onClick={refresh} disabled={loading}>刷新</button>
+    </div>
+    <div className="dialog__body">
+      {notice && <div role="status" className="approval-receipt">{notice}</div>}
+      {outstanding.map(check => <CheckStatus key={check.target.id} phase={check.phase} id={check.target.id} recheck={() => recheck(check.target)} />)}
+      {problem ? <div className="err" role="alert">{problem}</div>
+        : loading ? <p role="status">正在读取待审批记录…</p>
+        : <>
+          {selected && <p role="status">该请求已不在待办列表，不能据此判断审批结果。</p>}
+          {rows.length === 0 && <p className="small faint">当前没有待审批请求。</p>}
+          <div className="approval-list">
+            {rows.map(item => <button key={item.id} className="approval-row" type="button" onClick={() => select(item.id)}>
+              <span className="approval-row__top"><strong>{item.source_member || '来源未记录'}</strong>
+                <code>{item.tool}</code><span className={`badge ${DANGER_CLASS[item.danger] ?? 'badge--neutral'}`}>
+                  {item.risk || '风险未知'} · {item.danger}</span></span>
+              <span className="approval-row__scope">{scopeText(item)}</span>
+              {item.schedule_trigger_id && <span className="small faint">定时触发 <code>{item.schedule_trigger_id}</code> · 仅限本次</span>}
+              <span className="small faint">{item.execution_root || '执行目录未记录'} · {item.task_id ? `任务 ${item.task_id}` : `会话 ${item.session_id}`}</span>
+              <span className="small faint">{item.id} · {status(item) ? '决定待核实' : item.timeout_at ? `截止 ${new Date(item.timeout_at).toLocaleString()}` : '截止时间未知'}</span>
+            </button>)}
+          </div>
+        </>}
+    </div>
+    <div className="dialog__foot"><button className="btn" type="button" autoFocus onClick={close}>关闭</button></div>
+  </Modal>
 }
 
 const DANGER_CLASS: Record<string, string> = {
@@ -31,9 +109,9 @@ const DANGER_CLASS: Record<string, string> = {
  * - 元信息未知（`must_confirm` / `rememberable` 缺失，例如旧后端）：保守处理——
  *   不自动批准、不扩大授权、只允许本次明确允许/拒绝，隐藏「本会话全部允许」。
  * - 只有后端明确 `rememberable=true` 且 `must_confirm=false` 才渲染「本会话全部允许」。
- * - `timeout_at` 到期后禁用按钮并提示等待后端重新同步（超时由后端裁决为拒绝/取消）。
+ * - `timeout_at` 到期后禁用按钮并提示等待后端重新同步；超时不代表用户拒绝。
  */
-export function ApprovalDialog({ request, queued, onDecide }: ApprovalDialogProps) {
+export function ApprovalDialog({ request, queued, onDecide, check, onRecheck, onBrowse, fromInbox, notice, legacyPhase, onCheckLegacy }: ApprovalDialogProps) {
   const badge = DANGER_CLASS[request.danger] ?? 'badge--neutral'
   const fromGroupParticipant =
     typeof request.output_session === 'string' && request.output_session.length > 0
@@ -54,12 +132,9 @@ export function ApprovalDialog({ request, queued, onDecide }: ApprovalDialogProp
     typeof request.must_confirm === 'boolean' || request.rememberable_known === true
   const unknownMeta = !metaKnown
   // delete_path 无「记住」通道：即使后端元信息缺失也不给「本会话全部允许」。
-  const rememberAllowed =
-    !isDelete &&
-    request.must_confirm === false &&
-    request.rememberable === true &&
-    request.rememberable_known !== false
-  const timeoutAt = request.timeout_at ? new Date(request.timeout_at).getTime() : NaN
+  const modern = isRecordApproval(request)
+  const rememberAllowed = canRememberApproval(request) && !fromInbox && !(modern && fromGroupParticipant)
+  const timeoutAt = request.localDeadline ?? (request.timeout_at ? new Date(request.timeout_at).getTime() : NaN)
   const hasTimeout = Number.isFinite(timeoutAt)
   const [now, setNow] = useState(() => Date.now())
 
@@ -70,19 +145,23 @@ export function ApprovalDialog({ request, queued, onDecide }: ApprovalDialogProp
   }, [hasTimeout, timeoutAt])
 
   const expired = hasTimeout && now >= timeoutAt
+  const locked = expired || !!check || !!legacyPhase
+  const missingRoot = request.schedule_trigger_id != null && !request.execution_root?.trim()
+  const cannotApprove = locked || (modern && !hasTimeout) || missingRoot
   const remaining = hasTimeout ? Math.max(0, Math.ceil((timeoutAt - now) / 1000)) : null
 
   const decide = (approved: boolean, applyToSession: boolean) => {
-    if (expired) return
+    if (locked || (approved && cannotApprove)) return
     onDecide(approved, applyToSession)
   }
 
   return (
     <Modal
-      onClose={() => decide(false, false)}
+      onClose={() => onBrowse?.()}
+      className="approval-window"
       label={isDelete ? '需要确认删除操作' : '需要确认工具调用'}
       backdropClosable={false}
-      escapeClosable={false}
+      escapeClosable={!!fromInbox}
     >
         <div className="dialog__head">
           <div className="dialog__title">
@@ -96,6 +175,21 @@ export function ApprovalDialog({ request, queued, onDecide }: ApprovalDialogProp
         </div>
 
         <div className="dialog__body">
+          {notice && <div className="approval-receipt" role="status">{notice}</div>}
+          {check && <CheckStatus phase={check.phase} id={check.target.id} recheck={() => onRecheck?.(check.target)} />}
+          {legacyPhase && <CheckStatus phase={legacyPhase} id={request.id || request.tool_call_id} recheck={onCheckLegacy} />}
+          {modern && <div className="approval-context">
+            <div><span>来源成员</span><strong>{request.source_member || '未记录'}</strong> · {request.risk || '风险未知'}</div>
+            {request.schedule_trigger_id && <>
+              <div><span>定时触发</span><code>{request.schedule_trigger_id}</code></div>
+              <div>{missingRoot ? '无法核实执行目录，只能拒绝。' : '仅批准本次工具调用。下次触发仍需确认，重启后不会自动续跑。'}</div>
+            </>}
+            {request.tool === 'schedule_create' && <div>批准创建只会启用计划。每次写入和执行命令仍须单独确认。</div>}
+            <div><span>会话</span><code>{request.session_id}</code>{request.task_id && <> · 任务 <code>{request.task_id}</code></>}</div>
+            <div><span>执行根目录</span><code>{request.execution_root || '未记录，不能从当前会话推断'}</code></div>
+            <div><span>请求范围</span><code>{scopeText(request)}</code></div>
+            <div><span>有效期至</span>{request.timeout_at ? new Date(request.timeout_at).toLocaleString() : '未知，不能批准'}</div>
+          </div>}
           <div className="kv">
             <div className="kv__key">工具 / 危险级别</div>
             <div className="row">
@@ -113,9 +207,10 @@ export function ApprovalDialog({ request, queued, onDecide }: ApprovalDialogProp
             <div className="kv approval-meta">
               <div className="kv__key">审批信息</div>
               <div className="approval-meta__grid">
-                {request.approval_id && (
+                {(request.id || request.approval_id) && (
                   <span>
-                    审批 ID：<code>{request.approval_id}</code>
+                    审批 ID：<code>{request.id || request.approval_id}</code>
+                    {modern && ` · 版本 ${request.version}`}
                   </span>
                 )}
                 {request.requested_at && (
@@ -164,7 +259,7 @@ export function ApprovalDialog({ request, queued, onDecide }: ApprovalDialogProp
           {!mustConfirm && !unknownMeta && !rememberAllowed && (
             <div className="kv approval-must-confirm" role="note">
               <div className="kv__key">不支持记忆授权</div>
-              <div>后端明确这次调用不能被记为“本会话已批准”，请本次明确允许或拒绝。</div>
+              <div>{fromInbox || fromGroupParticipant ? '此处只能决定当前请求，不改变会话权限。' : '后端明确这次调用不能被记为“本会话已批准”，请本次明确允许或拒绝。'}</div>
             </div>
           )}
 
@@ -291,11 +386,14 @@ export function ApprovalDialog({ request, queued, onDecide }: ApprovalDialogProp
         </div>
 
         <div className="dialog__foot">
+          {onBrowse && <button type="button" autoFocus className="btn btn--ghost approval-browse" onClick={onBrowse}>
+            {fromInbox ? '返回待办' : '查看全部审批'}
+          </button>}
           <button
             className="btn"
             onClick={() => decide(false, false)}
             type="button"
-            disabled={expired}
+            disabled={locked}
           >
             拒绝
           </button>
@@ -304,7 +402,7 @@ export function ApprovalDialog({ request, queued, onDecide }: ApprovalDialogProp
               className="btn"
               onClick={() => decide(true, true)}
               type="button"
-              disabled={expired}
+              disabled={cannotApprove}
             >
               本会话全部允许
             </button>
@@ -313,8 +411,7 @@ export function ApprovalDialog({ request, queued, onDecide }: ApprovalDialogProp
             className="btn btn--primary"
             onClick={() => decide(true, false)}
             type="button"
-            autoFocus
-            disabled={expired}
+            disabled={cannotApprove}
           >
             允许
           </button>

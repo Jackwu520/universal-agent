@@ -45,6 +45,25 @@ describe('ToolCard 工具附图', () => {
     expect(apiMocks.mediaFile).not.toHaveBeenCalled()
   })
 
+  it('同一附图换会话后重新检查归属，不复用前一个会话的结果', async () => {
+    const image = { path: '/images/view-1234567890123456.jpg', mediaType: 'image/jpeg', caption: '截图' }
+    apiMocks.mediaFile.mockResolvedValueOnce({ kind: 'image', dataUrl: 'data:image/jpeg;base64,AA==' })
+      .mockRejectedValueOnce(new Error('not found'))
+    const card = item({ images: [image] })
+    const { rerender } = render(<ToolCard item={card} sessionId="s1" />)
+    fireEvent.click(await screen.findByRole('button', { name: '查看附图：截图' }))
+    rerender(<ToolCard item={card} sessionId="s2" />)
+    expect(await screen.findByText('截图（无法预览）')).toBeInTheDocument()
+    expect(apiMocks.mediaFile.mock.calls).toEqual([[image.path, 's1'], [image.path, 's2']])
+    expect(screen.queryByRole('dialog', { name: '查看工具附图' })).toBeNull()
+    apiMocks.mediaFile.mockRejectedValueOnce(new Error('revoked'))
+    rerender(<ToolCard item={card} sessionId="s1" />)
+    expect(screen.queryByRole('dialog', { name: '查看工具附图' })).toBeNull()
+    expect(await screen.findByText('截图（无法预览）')).toBeInTheDocument()
+    expect(apiMocks.mediaFile).toHaveBeenLastCalledWith(image.path, 's1')
+    expect(screen.queryByRole('dialog', { name: '查看工具附图' })).toBeNull()
+  })
+
   it('多帧缩略图按 caption 渲染；点击放大，Esc 关闭', async () => {
     apiMocks.mediaFile.mockImplementation((path: string) =>
       Promise.resolve({

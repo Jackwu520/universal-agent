@@ -20,6 +20,7 @@ from typing import Any, Protocol
 from universal_agent.agent.loop import (
     Agent,
     AgentStatus,
+    TurnResult,
 )
 from universal_agent.agent.runtime_events import (
     EVENT_AGENT_TURN_STOPPING,
@@ -46,6 +47,7 @@ from universal_agent.kernel.task import (
     TaskActor,
     TaskRunState,
     TaskVerification,
+    UnifiedTask,
 )
 from universal_agent.session.events import (
     SessionEvent,
@@ -485,7 +487,7 @@ async def finalize_task_terminal(
         try:
             note = await emit_task_notice(
                 notifications,
-                task_id=task_id,  # 稳定 task_id：Goal 与 UnifiedTask 共用同一去重身份
+                task_id=task_id,  # 只用正式任务的稳定身份，不能与会话局部的 Goal ID 混用。
                 session_id=sid,
                 type_=notice_type,
                 title=f"任务{notice_type.value}",
@@ -620,7 +622,7 @@ def _planless_dispatch(
     log: SessionLog,
     reason: NoReadyReason,
     claim_block: Callable[[Any, str], str | None] | None = None,
-) -> str | None:
+) -> tuple[str, str] | None:
     """FIX-01：无 ready 步骤时，判定是否把任务交给既有 Agent Loop。
 
     - 新任务有明确目标、授权有效、尚未执行过 → 首次执行（模型自主选路径）；
@@ -655,12 +657,28 @@ def _planless_dispatch(
         watermark = None
     if watermark is not None and not _has_user_input_since(log, watermark):
         return None
-    seq = log.events[-1].seq if log.events else 0
+    # 这里只选指令。与 DAG、审批续跑在同一处原子记录派发水位和总轮数。
+    return prefix, build(task)
+
+
+def task_workspace_matches(runtime: RoundRuntime, log: SessionLog, bound: str) -> bool:
+    """原目录若被替换为指向另一项目的链接也必须停下，不比较两个 resolve 的结果。"""
+    workspace = _workspace_for(log, runtime)
+    if not workspace or not (log.meta.cwd or getattr(log.meta, "personal", False)):
+        return False
+    expected = Path(bound) if bound else workspace
+    execution = getattr(runtime, "execution", None)
+    actual = getattr(getattr(execution, "workspace", None), "root", None)
     try:
-        service.record_dispatch(task_id, prefix, event_seq=seq)
-    except (AttributeError, TypeError):
-        pass
-    return build(task)
+        return (
+            expected == workspace
+            and expected.is_absolute()
+            and expected.resolve(strict=True) == expected
+            and expected.is_dir()
+            and (execution is None or expected == actual)
+        )
+    except (OSError, ValueError, RuntimeError):
+        return False
 
 
 def _unified_run_state_ready(service: Any, unified: Any, log: SessionLog) -> bool:
@@ -701,6 +719,38 @@ def _ready_dispatch_message(task: Any, ready: Sequence[Any]) -> str:
     )
 
 
+def _unified_claim_block(
+    service: UnifiedTaskService,
+    task: Any,
+    session_id: str,
+    claim_block: Callable[[Any, str], str | None] | None,
+) -> str | None:
+    """普通、审批与会话投递共用认领规则；没有验证器不降级主动任务。"""
+    if claim_block is None:
+        links = getattr(task, "links", None)
+        source = getattr(task, "source", None)
+        block = (
+            "proactive claim verifier unavailable; dispatch denied"
+            if getattr(links, "proactive_claim_id", None)
+            or getattr(source, "value", source) == "proactive"
+            else None
+        )
+    else:
+        block = claim_block(task, session_id)
+    if block is None:
+        return None
+    task_id = str(task.id)
+    if str(getattr(task.status, "value", task.status)) in ("active", "blocked"):
+        try:
+            service.pause(task_id, actor=TaskActor.SYSTEM, reason=f"proactive claim gate: {block}")
+        except Exception:
+            _LOGGER.warning("claim gate: pause failed for %s (block=%s)", task_id, block)
+    service.set_run_state(
+        task_id, TaskRunState.BLOCKED.value, reason=f"proactive claim gate: {block}"
+    )
+    return block
+
+
 async def execute_unified_task_round(
     *,
     runtime: RoundRuntime,
@@ -728,29 +778,17 @@ async def execute_unified_task_round(
     if status_value in ("paused", "cancelled", "completed", "archived"):
         # 正式任务处于不可执行/终态：保持原状，不派发、不推进，也不退回 Goal 路径。
         return RoundReport(False, detail=f"unified task is {status_value}")
-    # FIX-04：统一派发入口的认领证明门——先于 activate / agent.send / 派发水位
-    # 更新。首次无计划派发、DAG ready 步骤派发、重规划派发与后台恢复续跑全部
-    # 经过本入口，一处校验覆盖全部派发路径；组合根以 claim_block 注入判定。
-    if claim_block is not None:
-        block = claim_block(subject, session_id)
-        if block is not None:
-            # 保守阻断：不激活、不派发、不写派发水位。已处于可执行态的任务
-            # 统一裁决为暂停（与组合根 _suspend_uncommitted_claim_task 同规则，
-            # 防扫描循环空转）；pause 失败不影响本轮拒绝，下一轮再次拦截。
-            if status_value in ("active", "blocked"):
-                try:
-                    service.pause(
-                        task_id,
-                        actor=TaskActor.SYSTEM,
-                        reason=f"proactive claim gate: {block}",
-                    )
-                except Exception:
-                    _LOGGER.warning("claim gate: pause failed for %s (block=%s)", task_id, block)
-            service.set_run_state(
-                task_id, TaskRunState.BLOCKED.value, reason=f"proactive claim gate: {block}"
-            )
-            return RoundReport(False, detail=block)
+    # 早期裁决先于 activate/证据推进；真正派发前再次复用同一门，覆盖 detached 续跑。
+    block = _unified_claim_block(service, subject, session_id, claim_block)
+    if block is not None:
+        return RoundReport(False, detail=block)
     workspace = _workspace_for(log, runtime)
+    bound = getattr(getattr(subject, "links", None), "workspace", "")
+    if not task_workspace_matches(runtime, log, bound):
+        reason = "任务项目与会话执行根不一致，请核对原目录后再恢复。"
+        if status_value in ("active", "blocked"):
+            service.pause(task_id, actor=TaskActor.SYSTEM, reason=reason)
+        return RoundReport(False, detail=reason)
     # 创建入口未带 workspace 时，用会话实际工作区补齐绑定并在执行前采基线（幂等）。
     try:
         service.bind_task_workspace(task_id, workspace)
@@ -776,7 +814,6 @@ async def execute_unified_task_round(
     if agent.status is not AgentStatus.IDLE or agent.inbox.pending() > 0:
         return RoundReport(False, detail="agent busy")
     ready = service.ready_steps(task_id)
-    dispatch: str | None = None
     if not ready:
         reason = classify_no_ready(current)
         dispatched_before = True
@@ -791,29 +828,111 @@ async def execute_unified_task_round(
             detail = f"no ready step ({reason.value}; advanced={','.join(advanced)})"
             # FIX-01：无计划且已派发过（或门禁不放行）时进入结构化等待，
             # 不再每秒重复唤醒空转；新用户输入会让 sweep 恢复驱动。
-            state = (
-                TaskRunState.WAIT_INPUT.value
-                if reason in (NoReadyReason.MISSING_INPUT, NoReadyReason.PLAN_INVALID)
+            # A no-ready reason is diagnostic, not a runtime phase. Keep the
+            # persisted phase inside TaskRunState; detail/report retain the reason.
+            state = {
+                NoReadyReason.WAIT_CHILD: TaskRunState.WAIT_CHILD.value,
+                NoReadyReason.WAIT_APPROVAL: TaskRunState.WAIT_APPROVAL.value,
+                NoReadyReason.ALL_DONE_PENDING_VERIFY: TaskRunState.WAIT_VERIFY.value,
+            }.get(reason, TaskRunState.BLOCKED.value)
+            if (
+                reason in (NoReadyReason.MISSING_INPUT, NoReadyReason.PLAN_INVALID)
                 and dispatched_before
-                else reason.value
-            )
+            ):
+                state = TaskRunState.WAIT_INPUT.value
             service.set_run_state(task_id, state, reason=detail)
             return RoundReport(False, detail=detail, no_ready_reason=reason)
-        service.set_run_state(
-            task_id, TaskRunState.RUNNING.value, reason="planless dispatch to agent loop"
-        )
-        agent.send(dispatch, source=DRIVER_INBOX_SOURCE, task_id=task_id)
+        action, message = dispatch
     else:
-        service.set_run_state(task_id, TaskRunState.RUNNING.value, reason=f"ready={len(ready)}")
-        agent.send(
-            _ready_dispatch_message(current, ready), source=DRIVER_INBOX_SOURCE, task_id=task_id
+        action, message = "dispatch_steps", _ready_dispatch_message(current, ready)
+    return await dispatch_unified_turn(
+        runtime=runtime,
+        log=log,
+        agent=agent,
+        task=current,
+        action=action,
+        message=message,
+        claim_block=claim_block,
+    )
+
+
+async def dispatch_unified_turn(
+    *,
+    runtime: RoundRuntime,
+    log: SessionLog,
+    agent: Agent,
+    task: UnifiedTask,
+    action: str,
+    message: str,
+    after_turn: Callable[[TurnResult | None], Awaitable[None]] | None = None,
+    claim_block: Callable[[Any, str], str | None] | None = None,
+) -> RoundReport:
+    """已持有主会话锁的正式派发（含审批后另起新轮），不是旧 Goal 或普通聊天。"""
+    service = runtime.unified_tasks
+    session_id = str(log.session_id)
+    task_id = task.id
+    block = _unified_claim_block(service, task, session_id, claim_block)
+    if block is not None:
+        return RoundReport(False, detail=block)
+    revision = task.revision
+    workspace = _workspace_for(log, runtime)
+    if (
+        agent.status is not AgentStatus.IDLE
+        or agent.inbox.pending() > 0
+        or log.meta.session_id != session_id
+        or not task_workspace_matches(runtime, log, task.links.workspace)
+        or not service.record_dispatch(
+            task_id,
+            action,
+            session_id=session_id,
+            expected_revision=revision,
+            event_seq=log.events[-1].seq if log.events else 0,
         )
+    ):
+        return RoundReport(False, detail="task dispatch refused or round budget exhausted")
+    uncertain = True
     try:
-        turn_result = await agent.run_turn()
-    except asyncio.CancelledError:
-        raise
-    except Exception as exc:  # 与 Goal 路径一致：异常不空转
-        return RoundReport(True, detail=f"unified round crashed: {type(exc).__name__}")
+        if (
+            task.revision != revision + 1
+            or not task.dispatch_pending
+            or service.dispatch_for_session(session_id) is not task
+            or service.tool_execution_block_reason(session_id) is not None
+            or not task_workspace_matches(runtime, log, task.links.workspace)
+        ):
+            return RoundReport(False, detail="task binding changed after budget checkpoint")
+        agent.send(message, source=DRIVER_INBOX_SOURCE, task_id=task_id)
+        result = await _run_reserved_turn(
+            runtime=runtime,
+            log=log,
+            agent=agent,
+            task_id=task_id,
+            session_id=session_id,
+            workspace=workspace,
+            after_turn=after_turn,
+        )
+        uncertain = False
+        return result
+    finally:
+        service.finish_dispatch(task, uncertain=uncertain)
+
+
+async def _run_reserved_turn(
+    *,
+    runtime: RoundRuntime,
+    log: SessionLog,
+    agent: Agent,
+    task_id: str,
+    session_id: str,
+    workspace: Path | None,
+    after_turn: Callable[[TurnResult | None], Awaitable[None]] | None,
+) -> RoundReport:
+    service = runtime.unified_tasks
+    turn_result = await agent.run_turn()
+    if after_turn is not None:
+        await after_turn(turn_result)
+    current = service.get(task_id)
+    if current is None or current.status.value not in ("active", "blocked"):
+        return RoundReport(True, detail="task stopped during dispatch")
     # R03/FIX-02：用户取消当前轮次只停止本轮，不在此改写正式任务业务状态。
     # 是否把正式任务落为可恢复的 paused 由 /sessions/{id}/cancel 按显式 scope
     # （driver/all）决定，不能仅凭 cancel_cause=user 就暂停整个任务（scope=turn
@@ -889,6 +1008,8 @@ class _RoundGoalService(SessionGoalService):
 
 def bound_task_for_session(service: Any, session_id: str) -> Any | None:
     """会话绑定的正式任务（任意业务状态）；仅无绑定任务才是 Goal-only 会话。"""
+    if isinstance(service, UnifiedTaskService):
+        return service.dispatch_for_session(session_id)
     find = getattr(service, "find_for_session", None)
     if find is not None:
         try:
@@ -898,9 +1019,143 @@ def bound_task_for_session(service: Any, session_id: str) -> Any | None:
         if bound is not None:
             return bound
     current = getattr(service, "current_for_session", None)
-    if current is None:
+    return current(session_id) if current is not None else None
+
+
+@dataclass(frozen=True, slots=True)
+class _RoundTarget:
+    """仅用于一次扫描。必须复制值：暂停再恢复可以在同一个任务对象上完成。"""
+
+    session_id: str
+    workspace: Path | None
+    source: str
+    identifier: str
+    revision: int
+    task_workspace: str = ""
+    status: str = ""
+    run_state: str | None = None
+    goal_seq: int | None = None
+
+    def matches_pending_pause(self, runtime: RoundRuntime, log: SessionLog) -> bool:
+        """重扫可能读到旧的 active。只补刷从该快照连续写入的检查点/暂停。"""
+        if (
+            self.source != "goal"
+            or self.session_id != str(log.session_id)
+            or self.session_id != log.meta.session_id
+            or self.workspace != _workspace_for(log, runtime)
+            or self.goal_seq is None
+            or not 0 <= self.goal_seq < log.next_seq
+        ):
+            return False
+        changes = [e for e in log.events[self.goal_seq :] if e.type is SessionEventType.GOAL_CHANGE]
+        if not changes or changes[0].seq != self.goal_seq or changes[-1].seq < log.flushed_count:
+            return False
+        if [e.data.get("operation") for e in changes[1:]] not in (
+            ["pause"],
+            ["round_start", "pause"],
+        ):
+            return False
+        for index, change in enumerate(changes):
+            goal = fold_goal((change,))
+            phase = GoalPhase.PAUSED if change is changes[-1] else GoalPhase.ACTIVE
+            if (
+                goal is None
+                or goal.id != self.identifier
+                or goal.revision != self.revision + index
+                or goal.phase is not phase
+            ):
+                return False
+        return True
+
+    def matches_task(self, task: UnifiedTask, *, running: bool) -> bool:
+        """停止排队项需匹配原快照；开轮后允许本轮正常绑定根和推进修订。"""
+        if (
+            self.source != "unified"
+            or self.session_id != task.links.primary_session_id
+            or self.identifier != task.id
+        ):
+            return False
+        if running:
+            return task.links.workspace == self.task_workspace or (
+                not self.task_workspace and task.links.workspace == str(self.workspace)
+            )
+        return (
+            self.task_workspace == task.links.workspace
+            and self.revision == task.revision
+            and self.status == task.status.value
+            and self.run_state == task.run_state
+        )
+
+
+def _resolve_round(
+    runtime: RoundRuntime, log: SessionLog, session_id: str
+) -> tuple[_RoundTarget, UnifiedTask | None] | None:
+    """同一次查询返回身份和值对应的正式任务。跨 await 只保留身份，不重选代跑。"""
+    service = runtime.unified_tasks
+    if (
+        str(log.session_id) != session_id
+        or log.meta.session_id != session_id
+        or (isinstance(service, UnifiedTaskService) and service.archive_blocks_dispatch(session_id))
+    ):
         return None
-    return current(session_id)
+    workspace = _workspace_for(log, runtime)
+    unified = bound_task_for_session(service, session_id)
+    if unified is not None:
+        if (
+            unified.links.primary_session_id != session_id
+            or unified.status.value not in ("active", "blocked")
+            or not _unified_run_state_ready(service, unified, log)
+        ):
+            return None
+        target = _RoundTarget(
+            session_id,
+            workspace,
+            "unified",
+            unified.id,
+            unified.revision,
+            unified.links.workspace,
+            unified.status.value,
+            unified.run_state,
+        )
+        return target, unified
+    # 展示回放能跳过坏快照；驱动只认最后一次变更，不能穿过残缺身份复活旧目标。
+    # 先排除已结束的 Goal，避免 assess_task 在扫描时触发完成核验。
+    for change in reversed(log.events):
+        if change.type is SessionEventType.GOAL_CHANGE:
+            # 读取模型给旧记录填充默认值；缺身份、相位或计数时不能据此开新轮。
+            raw = change.data.get("goal")
+            if (
+                not isinstance(raw, dict)
+                or raw.get("phase") != GoalPhase.ACTIVE.value
+                or any(
+                    type(raw.get(key)) is not int
+                    for key in ("revision", "rounds_started", "max_rounds")
+                )
+            ):
+                return None
+            goal = fold_goal((change,))
+            if goal is not None and goal.id.strip():
+                return _RoundTarget(
+                    session_id, workspace, "goal", goal.id, goal.revision, goal_seq=change.seq
+                ), None
+            break
+    return None
+
+
+def _round_target(runtime: RoundRuntime, log: SessionLog, session_id: str) -> _RoundTarget | None:
+    candidate = _resolve_round(runtime, log, session_id)
+    if candidate is None:
+        return None
+    target, unified = candidate
+    # 半开轮允许入队，宿主修复后在锁内重判；不拿全日志序号做身份。
+    if (
+        unified is None
+        and not assess_task(
+            log.events, workspace=target.workspace, shell_sandbox=shell_sandbox_of(runtime)
+        ).drivable
+    ):
+        return None
+    return target
 
 
 async def execute_driven_round(
@@ -917,9 +1172,40 @@ async def execute_driven_round(
     正式任务（UnifiedTask）是唯一权威：会话绑定了正式任务时，无论其当前状态
     （ACTIVE / PAUSED / BLOCKED / PENDING / 终态）都只走统一任务链，不因它不满足
     执行条件就退回旧 Goal 路径继续执行；只有真正未绑定正式任务的 Goal-only 会话
-    才保持既有 Goal 驱动行为。不该被驱动时返回 `ran=False`——不做任何写入。
+    才保持既有 Goal 驱动行为。准入失配不写检查点；落盘后拒发同样返回 `ran=False`，
+    但仍保留真实轮次计数及用户要求的暂停。
     """
-    unified = bound_task_for_session(runtime.unified_tasks, session_id)
+    return await _drive_round(
+        runtime=runtime,
+        log=log,
+        agent=agent,
+        bus=bus,
+        session_id=session_id,
+        claim_block=claim_block,
+        expected=None,
+        stopping=None,
+    )
+
+
+async def _drive_round(
+    *,
+    runtime: RoundRuntime,
+    log: SessionLog,
+    agent: Agent,
+    bus: TypedEventBus,
+    session_id: str,
+    claim_block: Callable[[Any, str], str | None] | None,
+    expected: _RoundTarget | None,
+    stopping: Callable[[], bool] | None,
+) -> RoundReport:
+    """持锁直调与排队共用入口；排队必须比较扫描身份，失配留待下次扫描。"""
+    if stopping is not None and stopping():
+        return RoundReport(False, detail="driver stopping")
+    candidate = _resolve_round(runtime, log, session_id)
+    if candidate is None or (expected is not None and candidate[0] != expected):
+        detail = "driver target changed before dispatch" if expected else "no drivable target"
+        return RoundReport(False, detail=detail)
+    target, unified = candidate
     if unified is not None:
         return await execute_unified_task_round(
             runtime=runtime,
@@ -929,7 +1215,9 @@ async def execute_driven_round(
             session_id=session_id,
             claim_block=claim_block,
         )
-    workspace = _workspace_for(log, runtime)
+    workspace = target.workspace
+    if not task_workspace_matches(runtime, log, ""):
+        return RoundReport(False, detail="goal workspace mismatch")
     assessment = assess_task(
         log.events, workspace=workspace, shell_sandbox=shell_sandbox_of(runtime)
     )
@@ -953,9 +1241,71 @@ async def execute_driven_round(
     except GoalError as exc:
         return RoundReport(False, detail=exc.message)
 
-    # 1. 检查点先落盘：崩在轮中途，这一轮也已经计数。
-    await log.flush(durable=True)
     round_start_seq = round_event.seq
+    checkpoint = replace(target, revision=next_goal.revision, goal_seq=round_start_seq)
+
+    async def user_stopped(*, ran: bool) -> RoundReport:
+        # 用户打断前可正常编辑同一目标的预算。打断后的任何改版以及清除、
+        # 暂停再恢复、换绑、同号重建均不属于这次停止。
+        expected_goal = checkpoint
+        cutoff = agent.cancel_cutoff
+        if cutoff is not None:
+            for change in log.events[round_start_seq + 1 : cutoff]:
+                if change.type is not SessionEventType.GOAL_CHANGE:
+                    continue
+                edited = fold_goal((change,))
+                if (
+                    change.data.get("operation") not in ("edit", "amend")
+                    or edited is None
+                    or edited.phase is not GoalPhase.ACTIVE
+                    or edited.id != next_goal.id
+                    or edited.rounds_started != next_goal.rounds_started
+                    or edited.revision != expected_goal.revision + 1
+                ):
+                    return RoundReport(ran, detail="driver target changed during stop")
+                expected_goal = replace(
+                    expected_goal, revision=edited.revision, goal_seq=change.seq
+                )
+        if _resolve_round(runtime, log, session_id) != (expected_goal, None):
+            return RoundReport(ran, detail="driver target changed during stop")
+        pause = RoundFollowUp(
+            RoundDisposition.PAUSE, reason="用户取消", notice="后台任务已暂停（用户取消）"
+        )
+        await _apply_followup(
+            runtime,
+            log,
+            pause,
+            goal_id=next_goal.id,
+            session_id=session_id,
+            event_seq=round_start_seq,
+        )
+        return RoundReport(ran, pause.disposition, pause.reason)
+
+    # 1. 先写检查点，失败也不退还计数。停止已到达时把暂停接在原缓冲后，
+    # 用同一写者补刷；仍失败就保留待确认前缀，不能派发或改用第二份日志。
+    with agent.turn_checkpoint() as token:
+        cancelled_before = token.cancelled
+        try:
+            await log.flush(durable=True)
+        except Exception:
+            if not cancelled_before and token.cause is CancelCause.USER:
+                return await user_stopped(ran=False)
+            raise
+
+    # 先收到用户停止，再收到关停，仍按首因暂停；仅关停不能代用户写暂停。
+    if not cancelled_before and token.cancelled:
+        if token.cause is CancelCause.USER:
+            return await user_stopped(ran=False)
+        return RoundReport(False, detail="driver cancelled after checkpoint")
+    if stopping is not None and stopping():
+        return RoundReport(False, detail="driver stopping after checkpoint")
+    if (
+        _resolve_round(runtime, log, session_id) != (checkpoint, None)
+        or not task_workspace_matches(runtime, log, "")
+        or agent.status is not AgentStatus.IDLE
+        or agent.inbox.pending() > 0
+    ):
+        return RoundReport(False, detail="driver target changed after checkpoint")
 
     # 2. 指令 + 收尾验证钩子，然后跑这一轮。
     prompt = build_round_instruction(
@@ -972,6 +1322,10 @@ async def execute_driven_round(
         raise
     except Exception as exc:  # run_turn 自身约定不抛；兜底避免驱动循环空转
         _LOGGER.exception("driven round crashed (session=%s)", session_id)
+        if not cancelled_before and token.cause is CancelCause.USER:
+            return await user_stopped(ran=True)
+        if _resolve_round(runtime, log, session_id) != (checkpoint, None):
+            return RoundReport(True, detail="driver target changed during failure")
         followup = RoundFollowUp(
             RoundDisposition.BLOCK,
             reason=f"驱动执行异常：{type(exc).__name__}: {exc}"[:400],
@@ -988,6 +1342,12 @@ async def execute_driven_round(
         return RoundReport(True, followup.disposition, followup.reason)
 
     # 3. 收尾判定并落状态（按权威验收条件核验实际环境）。
+    # turn/end 已写后，flush / 广播仍可收到停止。不能伪改执行事实，也不能
+    # 让原本判为 CONTINUE 的目标自动再跑；更不能暂停中途替换的同号 Goal。
+    if token.cause is CancelCause.USER and not cancelled_before:
+        latest = fold_goal(log.events)
+        if latest is None or latest.phase is GoalPhase.ACTIVE:
+            return await user_stopped(ran=True)
     followup = decide_after_round(
         log.events,
         round_start_seq=round_start_seq,
@@ -1068,49 +1428,39 @@ async def _apply_followup(
             await _record_verification(
                 runtime, log, goal_id=goal_id, check=check, session_id=session_id
             )
-    notify_state = TaskNotifyPhase.NONE.value
     if followup.notice:
         bus = runtime.notice_bus
         if bus is not None:
             try:
                 # 只喂既有 /notices SSE；bridge 已跳过 source="task"，不会再建统一通知。
                 await bus.emit(EVENT_NOTICE, NoticeRaised(text=followup.notice, source="task"))
-                notify_state = TaskNotifyPhase.SUBMITTED.value
             except Exception:
-                notify_state = TaskNotifyPhase.FAILED.value
                 _LOGGER.warning("notice bus emit failed for session %s", session_id, exc_info=True)
 
-    canonical_id = goal_id
+    # g1 等编号只在会话中唯一。通知只挂会话；不把它写成正式任务引用，
+    # 否则投递、重试和已读回调都可能更新另一会话中恰好同号的 UnifiedTask。
     notifications = getattr(runtime, "notifications", None)
-    note: Any | None = None
     if notifications is not None:
-        from universal_agent.notification.adapters import emit_task_notice
+        from universal_agent.notification.contracts import NoticeSource
+        from universal_agent.notification.service import NoticeRequest
 
         task_notice_type = _terminal_notice_type(followup.disposition)
         if task_notice_type is not None:
             try:
-                note = await emit_task_notice(
-                    notifications,
-                    task_id=canonical_id,
-                    session_id=session_id,
-                    type_=task_notice_type,
-                    title=f"任务{task_notice_type.value}",
-                    body=followup.notice or followup.reason or "任务状态更新",
-                    requirements_version=None,
-                    event_seq=event_seq,
+                await notifications.raise_notice(
+                    NoticeRequest(
+                        source=NoticeSource.TASK,
+                        type=task_notice_type,
+                        title="会话目标更新",
+                        body=followup.notice or followup.reason or "任务状态更新",
+                        session_id=session_id,
+                        discriminator=f"goal:{goal_id}",
+                        event_seq=event_seq,
+                        channels=["inapp"],
+                    )
                 )
-                if note is not None:
-                    notify_state = TaskNotifyPhase.SUBMITTED.value
             except Exception:
-                notify_state = TaskNotifyPhase.FAILED.value
                 _LOGGER.warning("task notice failed for session %s", session_id, exc_info=True)
-    if note is not None:
-        from universal_agent.notification.service import (
-            notify_phase_from_notification,
-        )
-
-        notify_state = notify_phase_from_notification(note)
-    _record_notify_state(runtime, canonical_id, notify_state, reason=followup.reason or "")
 
 
 async def _record_verification(

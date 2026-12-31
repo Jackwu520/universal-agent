@@ -8,11 +8,14 @@ from __future__ import annotations
 
 import asyncio
 import re
+from collections.abc import Iterator
+from contextlib import contextmanager
+from pathlib import Path
 
 from pydantic import BaseModel, Field
 
 from universal_agent.kernel.errors import ErrorCode
-from universal_agent.kernel.fs import FileChangedDuringWrite
+from universal_agent.kernel.fs import CommitChecks, FileChangedDuringWrite
 from universal_agent.model.types import JsonValue
 from universal_agent.security.permission import DangerLevel
 from universal_agent.tool.definitions.edit_guard import ReadObservation, check_observed
@@ -115,6 +118,34 @@ def build_file_tools(
     """
     seen = observation if observation is not None else ReadObservation()
 
+    def scheduled_write(ctx: ToolContext) -> bool:
+        # 两个标记都不存在才是普通写入；残缺装配不能降级成无守卫写入。
+        return "scheduled_prompt" in ctx.services or "scheduled_commit" in ctx.services
+
+    def write_checks(ctx: ToolContext, tool: str, path: str, target: Path) -> CommitChecks:
+        if not scheduled_write(ctx):
+            return {}
+        guard = ctx.services.get("scheduled_commit")
+        if ctx.services.get("scheduled_prompt") is not True or not callable(guard):
+            raise PermissionError("定时写入缺少提交守卫")
+
+        def verify_path() -> None:
+            try:
+                if execution.workspace.resolve(path) != target:
+                    raise PermissionError("定时写入目标已改变")
+            except (ExecError, RuntimeError, ValueError) as exc:
+                raise PermissionError("无法确认定时写入目标") from exc
+
+        @contextmanager
+        def before_replace(actual: Path) -> Iterator[None]:
+            if actual != target:
+                raise PermissionError("定时写入与原目标不符")
+            with guard(ctx, tool, path, verify_path):
+                yield
+
+        verify_path()
+        return {"replace_guard": before_replace}
+
     async def read_file(ctx: ToolContext, args: ReadFileArgs) -> ToolOutcome:
         # 展示文本与登记指纹来自同一次读盘：两次读之间若有外部保存，模型会看到旧内容
         # 却拿到新版本指纹，之后基于旧内容的覆盖就绕过了 read-before-edit 守卫。
@@ -201,6 +232,7 @@ def build_file_tools(
                 args.content,
                 expected_sha256=sha_before,
                 expect_absent=not existed,
+                **write_checks(ctx, "write_file", args.path, target),
             )
         except FileChangedDuringWrite as exc:
             if intent is not None:
@@ -246,6 +278,7 @@ def build_file_tools(
         return ToolOutcome(content=content, value=value)
 
     async def edit_file(ctx: ToolContext, args: EditFileArgs) -> ToolOutcome:
+        original = execution.workspace.resolve(args.path) if scheduled_write(ctx) else None
         try:
             text, before_raw = await execution.read_text_for_edit(args.path, limit=MAX_EDIT_BYTES)
         except UneditableTextError as exc:
@@ -270,7 +303,7 @@ def build_file_tools(
                 is_error=True,
                 code=str(ErrorCode.TOOL_FAILED),
             )
-        target = execution.workspace.resolve(args.path)
+        target = original or execution.workspace.resolve(args.path)
         rel = execution.workspace.display(target)
         sha_before = sha256_hex(before_raw)
         guard = check_observed(
@@ -309,7 +342,12 @@ def build_file_tools(
                 )
         try:
             # 提交替换前复核目标仍等于编辑读取时的版本，关闭并发修改窗口（R2）。
-            await execution.write_text(args.path, updated, expected_sha256=sha_before)
+            await execution.write_text(
+                args.path,
+                updated,
+                expected_sha256=sha_before,
+                **write_checks(ctx, "edit_file", args.path, target),
+            )
         except FileChangedDuringWrite as exc:
             if intent is not None:
                 assert changes is not None

@@ -1,18 +1,24 @@
+import { useEffect } from 'react'
 import { act, fireEvent, render, screen, waitFor, within } from '@testing-library/react'
 import userEvent from '@testing-library/user-event'
 import { beforeEach, describe, expect, it, vi } from 'vitest'
 
 import type {
   ApprovalRequest,
+  InboxNotification,
   SessionDetail,
   SessionEvent,
   SessionMeta,
   SettingsView,
   StreamFrame,
+  TaskViewRecord,
 } from '../src/core/contracts/types'
 
 const apiMocks = vi.hoisted(() => ({
   health: vi.fn(),
+  identity: vi.fn(),
+  pairDevice: vi.fn(),
+  groupResources: vi.fn().mockRejectedValue(new Error('监控样本暂不可用')),
   listSessions: vi.fn(),
   createSession: vi.fn(),
   getSession: vi.fn(),
@@ -24,7 +30,11 @@ const apiMocks = vi.hoisted(() => ({
   deleteSession: vi.fn(),
   cancel: vi.fn(),
   approvals: vi.fn(),
+  approvalRecords: vi.fn(),
+  decideRecord: vi.fn(),
   decide: vi.fn(),
+  questions: vi.fn(),
+  answerQuestion: vi.fn(),
   tools: vi.fn(),
   worlds: vi.fn(),
   settings: vi.fn(),
@@ -36,17 +46,21 @@ const apiMocks = vi.hoisted(() => ({
   extensions: vi.fn(),
   workspaces: vi.fn(),
   switchWorkspace: vi.fn(),
+  setSessionWorkspace: vi.fn(),
   tree: vi.fn(),
   file: vi.fn(),
   // FE-04 新增产品接口层方法（App 挂载/任务中心/操作台/通知中心会用到）
   runtimeInfo: vi.fn(),
   noticesHistory: vi.fn(),
+  notifications: vi.fn(),
+  markNotificationRead: vi.fn(),
   ackNotices: vi.fn(),
   tasks: vi.fn(),
   schedules: vi.fn(),
   scheduleAction: vi.fn(),
   updateStatus: vi.fn(),
   task: vi.fn(),
+  taskVerify: vi.fn(),
   subagents: vi.fn(),
   memories: vi.fn(),
   sessionContext: vi.fn(),
@@ -118,6 +132,7 @@ vi.mock('../src/core/api/client', () => {
     api: apiMocks,
     ApiError,
     OFFLINE_HINT: '连不上后端',
+    isEndpointUnavailable: (err: unknown) => err instanceof ApiError && err.status === 404,
     errorText: (err: unknown) => (err instanceof Error ? err.message : String(err)),
     toApiError: vi.fn(),
   }
@@ -131,7 +146,22 @@ vi.mock('../src/core/api/stream', () => ({
   readSSE: vi.fn(),
 }))
 
+// App lifecycle is tested at the PTY boundary; real socket disposal/frames live in components.test.
+const terminalLifecycle = vi.hoisted(() => ({ opened: vi.fn(), closed: vi.fn() }))
+vi.mock('../src/features/workspace/TerminalDock', () => ({
+  TerminalDock: function TerminalProbe({ workspace, onToggle }: { workspace: string | null; onToggle: () => void }) {
+    useEffect(() => {
+      terminalLifecycle.opened()
+      return () => { terminalLifecycle.closed() }
+    }, [])
+    return <section data-testid="terminal-boundary"><span>{workspace}</span><button onClick={onToggle}>关闭测试终端</button></section>
+  },
+}))
+
 import App from '../src/app/App'
+import { ApiError } from '../src/core/api/client'
+import { requestAuthCheck } from '../src/core/api/request'
+import { AuthBoundary } from '../src/features/auth/AuthPanel'
 import { APPEARANCE_KEY } from '../src/core/state/theme'
 
 const TS = '2026-12-17T10:00:00.000Z'
@@ -183,7 +213,7 @@ function detailWith(events: SessionEvent[], extra: Partial<SessionDetail> = {}):
       approvals_asked: 0,
       approvals_denied: 0,
       retries: 0,
-      usage: { input_tokens: 120, output_tokens: 30 },
+      usage: { input_tokens: 120, output_tokens: 30, cache_read_tokens: 0, cache_write_tokens: 0 },
     },
     todos: [],
     goal: null,
@@ -233,6 +263,12 @@ const APPROVAL: ApprovalRequest = {
   arguments: { command: 'ls' },
 }
 
+const RECORD: ApprovalRequest = {
+  ...APPROVAL, id: 'apr_local', session_id: 's1', task_id: 'task-one', version: 2, status: 'pending',
+  source_member: '校对成员', execution_root: '/real/workdir', risk: 'high', must_confirm: false, rememberable: true,
+  requested_at: '2025-01-01T11:58:00Z', timeout_at: '2025-01-01T12:04:00Z', server_now: '2025-01-01T12:00:00Z',
+}
+
 function stubMedia(): void {
   vi.stubGlobal(
     'matchMedia',
@@ -254,9 +290,12 @@ beforeEach(() => {
   streamMocks.streamSessionEvents.mockReset()
 
   stubMedia()
+  terminalLifecycle.opened.mockClear()
+  terminalLifecycle.closed.mockClear()
   apiMocks.listSessions.mockResolvedValue([META])
   apiMocks.getSession.mockResolvedValue(detailWith(HISTORY_EVENTS))
   apiMocks.approvals.mockResolvedValue([])
+  apiMocks.questions.mockResolvedValue([])
   apiMocks.settings.mockResolvedValue(SETTINGS)
   apiMocks.workspaces.mockResolvedValue({
     current: '/repo',
@@ -268,6 +307,7 @@ beforeEach(() => {
   })
   // FE-04：后端能力探测 / 通知历史 / 任务聚合 / 操作台数据
   apiMocks.runtimeInfo.mockResolvedValue(RUNTIME_INFO)
+  apiMocks.notifications.mockRejectedValue(new ApiError(404, '旧版后端'))
   apiMocks.noticesHistory.mockResolvedValue({
     items: [],
     last_id: 0,
@@ -312,8 +352,131 @@ beforeEach(() => {
 })
 
 describe('App 集成（历史回放 / 实时流 / 审批 / 恢复 / 主题 / 抽屉 / 任务中心）', () => {
+  it('定时审批能核对实例，按审批主键决定一次，不记忆授权', async () => {
+    window.history.replaceState({}, '', '/')
+    apiMocks.listSessions.mockResolvedValue([])
+    const item = { ...RECORD, task_id: null, source_member: '定时任务', schedule_trigger_id: 'fire-01',
+      must_confirm: true, rememberable: false }
+    apiMocks.approvalRecords.mockResolvedValue([item])
+    apiMocks.decideRecord.mockResolvedValue({ resolved: true, approval_id: item.id })
+    render(<App />)
+    fireEvent.click(await screen.findByRole('button', { name: '审批中心' }))
+    const inbox = within(await screen.findByRole('dialog', { name: '审批中心' }))
+    fireEvent.click(await inbox.findByRole('button', { name: /fire-01/ }))
+    const dialog = within(await screen.findByRole('dialog', { name: '需要确认工具调用' }))
+    expect(dialog.getByText('fire-01')).toBeInTheDocument()
+    expect(dialog.getByText(/下次触发仍需确认/)).toBeInTheDocument()
+    expect(dialog.queryByText('本会话全部允许')).toBeNull()
+    fireEvent.click(dialog.getByRole('button', { name: '允许' }))
+    await waitFor(() => expect(apiMocks.decideRecord).toHaveBeenCalledWith('apr_local', 2, true))
+    expect(apiMocks.decideRecord).toHaveBeenCalledTimes(1)
+    expect(apiMocks.decide).not.toHaveBeenCalled()
+  })
+
+  it.each([
+    { trigger: 'fire-B', status: 'pending' },
+    { trigger: undefined, status: 'approved' },
+  ])('定时审批丢回执后不接受错实例的 $status 回查，只能继续核对原实例', async ({ trigger, status }) => {
+    window.history.replaceState({}, '', '/')
+    apiMocks.listSessions.mockResolvedValue([])
+    const item = { ...RECORD, task_id: null, source_member: '定时任务', schedule_trigger_id: 'fire-A',
+      must_confirm: true, rememberable: false }
+    const exact = vi.fn()
+      .mockResolvedValueOnce([{ ...item, schedule_trigger_id: trigger, status }])
+      .mockResolvedValue([{ ...item, status: 'rejected' }])
+    apiMocks.approvalRecords.mockImplementation(async id => id ? exact(id) : [item])
+    apiMocks.decideRecord.mockRejectedValue(new ApiError(0, '断线'))
+    render(<App />)
+    fireEvent.click(await screen.findByRole('button', { name: '审批中心' }))
+    fireEvent.click(await screen.findByRole('button', { name: /fire-A/ }))
+    const dialog = within(await screen.findByRole('dialog', { name: '需要确认工具调用' }))
+    fireEvent.click(dialog.getByRole('button', { name: '允许' }))
+    const retry = await dialog.findByRole('button', { name: '重新核对' })
+    expect(dialog.getByRole('button', { name: '允许' })).toBeDisabled()
+    expect(dialog.getByRole('button', { name: '拒绝' })).toBeDisabled()
+    expect(dialog.getByText(/尚未确认 apr_local 的决定/)).toBeInTheDocument()
+    expect(exact.mock.calls).toEqual([['apr_local']])
+    fireEvent.click(retry)
+    expect(await screen.findByText(/回查结果：已拒绝/)).toBeInTheDocument()
+    expect(exact.mock.calls).toEqual([['apr_local'], ['apr_local']])
+    expect(apiMocks.decideRecord.mock.calls).toEqual([['apr_local', 2, true]])
+    expect(apiMocks.decide).not.toHaveBeenCalled()
+  })
+
+  it('定时审批若声称可免审，不得回退成旧工具调用号', async () => {
+    window.history.replaceState({}, '', '/')
+    apiMocks.listSessions.mockResolvedValue([])
+    apiMocks.approvalRecords.mockResolvedValue([{ ...RECORD, task_id: null, schedule_trigger_id: 'fire-corrupt' }])
+    render(<App />)
+    fireEvent.click(await screen.findByRole('button', { name: '审批中心' }))
+    expect(await screen.findByText(/审批记录不完整/)).toBeInTheDocument()
+    expect(apiMocks.decideRecord).not.toHaveBeenCalled()
+    expect(apiMocks.decide).not.toHaveBeenCalled()
+  })
+
+  it('未打开会话也可从审批中心拒绝指定来源，不切换会话；迟到的列表不能复活决定', async () => {
+    window.history.replaceState({}, '', '/')
+    apiMocks.listSessions.mockResolvedValue([])
+    let stale!: (rows: ApprovalRequest[]) => void
+    apiMocks.approvalRecords.mockResolvedValueOnce([RECORD]).mockReturnValueOnce(new Promise(resolve => { stale = resolve }))
+    apiMocks.decideRecord.mockResolvedValue({ resolved: true, approval_id: RECORD.id })
+    render(<App />)
+    fireEvent.click(await screen.findByRole('button', { name: '审批中心' }))
+    const inbox = within(await screen.findByRole('dialog', { name: '审批中心' }))
+    const row = await inbox.findByRole('button', { name: /校对成员/ })
+    fireEvent.click(inbox.getByText('刷新'))
+    fireEvent.click(row)
+    const dialog = within(await screen.findByRole('dialog', { name: '需要确认工具调用' }))
+    expect(dialog.getByText('/real/workdir')).toBeInTheDocument()
+    expect(dialog.getByText('task-one')).toBeInTheDocument()
+    expect(dialog.queryByText('本会话全部允许')).toBeNull()
+    fireEvent.click(dialog.getByText('拒绝'))
+    expect(await screen.findByText(/服务器已记录：已拒绝/)).toBeInTheDocument()
+    await act(async () => stale([RECORD]))
+    expect(screen.queryByText('校对成员')).toBeNull()
+    expect(apiMocks.decideRecord).toHaveBeenCalledWith('apr_local', 2, false)
+    expect(apiMocks.decideRecord).toHaveBeenCalledTimes(1)
+    expect(apiMocks.decide).not.toHaveBeenCalled()
+    expect(apiMocks.getSession).not.toHaveBeenCalled()
+  })
+
+  it('中心失权不是空列表，恢复时仅刷新读取，服务器剩余时间决定队首是否有效', async () => {
+    window.history.replaceState({}, '', '/')
+    apiMocks.listSessions.mockResolvedValue([])
+    apiMocks.approvalRecords.mockRejectedValueOnce(new ApiError(403, '需要本机授权')).mockResolvedValueOnce([
+      { ...RECORD, id: 'apr_expired', server_now: RECORD.timeout_at }, RECORD,
+    ])
+    render(<App />)
+    fireEvent.click(await screen.findByRole('button', { name: '审批中心' }))
+    const inbox = within(await screen.findByRole('dialog', { name: '审批中心' }))
+    expect(await inbox.findByRole('alert')).toHaveTextContent('本机管理权限')
+    expect(inbox.queryByText('当前没有待审批请求。')).toBeNull()
+    fireEvent.click(inbox.getByText('刷新'))
+    expect(await inbox.findByRole('button', { name: /apr_local/ })).toBeEnabled()
+    expect(inbox.queryByText(/apr_expired/)).toBeNull()
+    expect(apiMocks.decideRecord).not.toHaveBeenCalled()
+  })
+
+  it('跨会话迟到的现代决定只更新该记录，不带入本会话权限', async () => {
+    window.history.replaceState({}, '', '/?session=s1&permission=ask')
+    const other = { ...META, session_id: 's2', title: '第二项目', cwd: '/other' }
+    apiMocks.listSessions.mockResolvedValue([META, other])
+    apiMocks.getSession.mockImplementation(async id => detailWith([], { meta: id === 's2' ? other : META }))
+    apiMocks.approvals.mockImplementation(async id => id === 's1' ? [RECORD] : [])
+    let finish!: (value: unknown) => void
+    apiMocks.decideRecord.mockReturnValueOnce(new Promise(resolve => { finish = resolve }))
+    render(<App />)
+    fireEvent.click(await screen.findByText('本会话全部允许'))
+    fireEvent.click(await within(screen.getByRole('complementary', { name: '会话' })).findByText('第二项目'))
+    await waitFor(() => expect(apiMocks.approvals).toHaveBeenCalledWith('s2'))
+    await act(async () => finish({ resolved: true, approval_id: RECORD.id }))
+    expect(screen.getByRole('combobox', { name: '操作权限' })).toHaveValue('ask')
+    expect(apiMocks.decideRecord).toHaveBeenCalledTimes(1)
+  })
+
   it('从工作台打开五组设置，关闭后仍是原文件和原草稿', async () => {
     window.history.replaceState({}, '', '/?session=s1&file=README.md')
+    apiMocks.listSessions.mockResolvedValue([{ ...META, cwd: '/repo' }])
     apiMocks.file.mockResolvedValue({
       kind: 'text', content: 'hello', size: 5, lines: 1, mime: 'text/markdown', truncated: false,
     })
@@ -333,6 +496,8 @@ describe('App 集成（历史回放 / 实时流 / 审批 / 恢复 / 主题 / 抽
     expect(screen.getByLabelText('输入消息')).toBe(input)
     expect(input).toHaveValue('根据这份文档整理提纲')
     expect(screen.getByRole('region', { name: '代码工作区' })).toBeInTheDocument()
+    expect(await screen.findByLabelText('编辑代码')).toHaveValue('hello')
+    expect(apiMocks.file).toHaveBeenCalledWith('README.md', '/repo')
     expect(new URL(location.href).searchParams.get('file')).toBe('README.md')
   })
 
@@ -411,6 +576,22 @@ describe('App 集成（历史回放 / 实时流 / 审批 / 恢复 / 主题 / 抽
     expect(apiMocks.scheduleAction).toHaveBeenCalledWith('p1', 'pause')
     fireEvent.click(await screen.findByRole('button', { name: /核对周报.*待确认/ }))
     await waitFor(() => expect(apiMocks.getSession).toHaveBeenCalledWith('s1', expect.anything()))
+  })
+
+  it('侧栏没有普通任务也能回查定时操作，失败不重发、不保留已失权的计划', async () => {
+    window.history.replaceState({}, '', '/')
+    apiMocks.tasks.mockResolvedValue(EMPTY_TASKS_PAGE)
+    apiMocks.schedules.mockResolvedValue({ items: [{ id: 'p1', kind: 'schedule', payload: { name: '开盘提醒' },
+      status: 'active', timezone: 'UTC', last_trigger: { id: 't', delivery: 'legacy_unknown' } }] })
+    apiMocks.scheduleAction.mockRejectedValueOnce(new Error('断线'))
+    render(<App />)
+    fireEvent.click(await screen.findByText('开盘提醒'))
+    expect(screen.getByText(/旧记录待核实/)).toBeInTheDocument()
+    apiMocks.schedules.mockRejectedValue(new Error('无访问权限'))
+    fireEvent.click(screen.getByRole('button', { name: '暂停' }))
+    expect(await screen.findByText(/定时任务暂时无法更新/)).toBeInTheDocument()
+    expect(screen.queryByText('开盘提醒')).toBeNull()
+    expect(apiMocks.scheduleAction).toHaveBeenCalledTimes(1)
   })
 
   it('运行时收起过程后即使有新推理并重新挂载也保持收起', async () => {
@@ -873,6 +1054,36 @@ describe('App 集成（历史回放 / 实时流 / 审批 / 恢复 / 主题 / 抽
     await waitFor(() => expect(screen.queryByText('该吃饭了')).not.toBeInTheDocument())
   })
 
+  it('全自动会话也拒绝把缺审批主键的定时记录按旧工具号提交', async () => {
+    window.history.replaceState({}, '', '/?session=s1&permission=allow')
+    apiMocks.getSession.mockResolvedValue(detailWith([]))
+    apiMocks.approvals.mockResolvedValue([{ ...APPROVAL, schedule_trigger_id: 'fire-no-id', must_confirm: false }])
+    render(<App />)
+    expect(await screen.findByText(/审批记录不完整/)).toBeInTheDocument()
+    expect(apiMocks.decide).not.toHaveBeenCalled()
+    expect(apiMocks.decideRecord).not.toHaveBeenCalled()
+  })
+
+  it('定时审批的真实执行目录缺失时只能拒绝', async () => {
+    window.history.replaceState({}, '', '/?session=s1&permission=allow')
+    apiMocks.decideRecord.mockResolvedValue({ resolved: true, approval_id: RECORD.id })
+    apiMocks.getSession.mockResolvedValue(detailWith([]))
+    apiMocks.approvals.mockResolvedValue([{ ...RECORD, task_id: null, schedule_trigger_id: 'fire-held',
+      execution_root: null, must_confirm: true, rememberable: false }])
+    render(<App />)
+    const dialog = within(await screen.findByRole('dialog', { name: '需要确认工具调用' }))
+    expect(dialog.getByText(/无法核实执行目录/)).toBeInTheDocument()
+    expect(dialog.getByRole('button', { name: '允许' })).toBeDisabled()
+    expect(dialog.getByRole('button', { name: '拒绝' })).toBeEnabled()
+    expect(dialog.queryByRole('button', { name: '本会话全部允许' })).toBeNull()
+    expect(apiMocks.decide).not.toHaveBeenCalled()
+    expect(apiMocks.decideRecord).not.toHaveBeenCalled()
+    fireEvent.click(dialog.getByRole('button', { name: '拒绝' }))
+    await waitFor(() => expect(apiMocks.decideRecord).toHaveBeenCalledWith('apr_local', 2, false))
+    expect(apiMocks.decideRecord).toHaveBeenCalledTimes(1)
+    expect(apiMocks.decide).not.toHaveBeenCalled()
+  })
+
   it('元信息未知的审批：全自动档位不自动批准；只允许本次明确允许（不传记忆授权）', async () => {
     window.history.replaceState({}, '', '/?session=s1&permission=allow')
     // 空会话事件：不覆盖 URL 里的 permission=allow 档位
@@ -907,5 +1118,1199 @@ describe('App 集成（历史回放 / 实时流 / 审批 / 恢复 / 主题 / 抽
       ),
     )
     expect(screen.queryByRole('dialog')).not.toBeInTheDocument()
+  })
+})
+
+
+describe('站内通知补读', () => {
+  beforeEach(() => {
+    window.history.replaceState({}, '', '/')
+    apiMocks.sessionStatus.mockResolvedValue({ status: 'idle' })
+    apiMocks.subagents.mockResolvedValue({ items: [] })
+  })
+  const target = {
+    task_id: 'old-task', goal_id: 'g1', source: 'unified', objective: '旧任务核对',
+    task_status: 'unverified', phase: 'complete', status: 'completed', session_ids: ['s1'],
+    primary_session_id: 's1', session_id: 's1', created_at: TS, updated_at: TS,
+    actions: { pause: false, resume: false, clear: false, cancel_turn: false,
+      cancel_driver: false, confirm: true, reverify: false, verify: true },
+    title: '旧任务核对', cwd: '/repo', parent_session: null, drivable: false, reason: null,
+    round_no: 1, max_rounds: 2, rounds_started: 1, revision: 1, blocker: null,
+    completion_verified: false, verification_state: 'unverified', verification_source: null,
+    verification_reason: null, pending_approvals: 0, running: false, driver_inflight: false,
+    open_turn: null, verification: 'unverified', run_state: 'wait_verify', notify_state: 'read',
+    requirements_version: 1,
+  } satisfies TaskViewRecord
+  const row: InboxNotification = {
+    id: 'n1', source: 'task', type: 'task_completed', task_id: 'old-task', session_id: 's1',
+    created_at: TS, title: '离线结果', body: '文档整理完毕', feedback: { read: false },
+  }
+  const bell = () => screen.getByRole('button', { name: /^通知中心/ })
+
+  it('多个同步请求合并为在途和尾随各一次，慢查询也能落地', async () => {
+    let resolve!: (rows: InboxNotification[]) => void
+    apiMocks.notifications.mockReturnValueOnce(new Promise(done => { resolve = done }))
+      .mockReturnValue(new Promise(() => undefined))
+    render(<App />)
+    await waitFor(() => expect(apiMocks.notifications).toHaveBeenCalledTimes(1))
+    act(() => {
+      for (let i = 0; i < 5; i++) document.dispatchEvent(new Event('visibilitychange'))
+    })
+    expect(apiMocks.notifications).toHaveBeenCalledTimes(1)
+    await act(async () => { resolve([row]) })
+    expect(bell()).toHaveAccessibleName('通知中心（1 条未读）')
+    expect(apiMocks.notifications).toHaveBeenCalledTimes(2)
+  })
+
+  it('反馈被拒后清除两份记录，历史请求迟到也不能回填', async () => {
+    let delayed!: (history: unknown) => void
+    apiMocks.notifications.mockResolvedValue([row])
+    apiMocks.noticesHistory.mockReturnValue(new Promise(done => { delayed = done }))
+    apiMocks.markNotificationRead.mockRejectedValue(new ApiError(403, '无权访问'))
+    render(<App />)
+    act(() => streamMocks.streamNotices.mock.calls[0][0].onFrame({
+      type: 'agent/notice', data: { text: '撤权前本地动态', source: 'task', sessionId: 's1' },
+    }))
+    fireEvent.click(await screen.findByRole('button', { name: '通知中心（1 条未读）' }))
+    fireEvent.click(await screen.findByRole('button', { name: '标为已读' }))
+    expect(await screen.findByText(/通知访问权限已失效/)).toBeInTheDocument()
+    act(() => streamMocks.streamNotices.mock.calls[0][0].onFrame({
+      type: 'agent/notice', data: { text: '权限失效后迟到', source: 'task', session_id: 's1' },
+    }))
+    expect(screen.queryByText('权限失效后迟到')).toBeNull()
+    await act(async () => { delayed({ items: [{ id: 1, text: '旧动态' }], last_id: 1, ack_id: 0, unread: 1 }) })
+    expect(screen.queryByText(row.body)).toBeNull()
+    expect(screen.queryByText('旧动态')).toBeNull()
+    expect(apiMocks.ackNotices).not.toHaveBeenCalled()
+    apiMocks.noticesHistory.mockRejectedValue(new ApiError(503, '历史不可用'))
+    fireEvent.click(screen.getByRole('button', { name: '刷新' }))
+    fireEvent.click(await screen.findByRole('button', { name: '临时动态' }))
+    expect(screen.queryByText('撤权前本地动态')).toBeNull()
+    expect(screen.queryByText('权限失效后迟到')).toBeNull()
+  })
+
+  it('临时动态 ACK 缺失游标时只重读，不重复提交', async () => {
+    apiMocks.noticesHistory.mockResolvedValue({ items: [{ id: 1, text: '临时通知', at: TS }],
+      last_id: 1, ack_id: 0, unread: 1, persistent: false })
+    apiMocks.ackNotices.mockResolvedValueOnce({}).mockRejectedValue(new Error('禁止重发'))
+    render(<App />)
+    fireEvent.click(await screen.findByRole('button', { name: '通知中心（1 条未读）' }))
+    expect(await screen.findByText(/服务端未确认本次游标/)).toBeInTheDocument()
+    expect(apiMocks.ackNotices).toHaveBeenCalledExactlyOnceWith(1)
+    expect(bell()).toHaveAccessibleName('通知中心（1 条未读）')
+  })
+
+  it('旧版历史先到，迟到的 404 后才确认，ACK 在途重开只追认显式看过的新游标', async () => {
+    let missing!: (err: Error) => void
+    let ack!: (value: unknown) => void
+    const history = (id: number) => ({ items: [{ id, type: 'task/changed', at: TS, text: `临时记录${id}` }],
+      last_id: id, ack_id: 0, unread: 1, persistent: false })
+    apiMocks.notifications.mockReturnValueOnce(new Promise((_, fail) => { missing = fail }))
+    apiMocks.noticesHistory.mockResolvedValue(history(10))
+    apiMocks.ackNotices.mockReturnValueOnce(new Promise(done => { ack = done }))
+      .mockResolvedValue({ acked: 11, last_id: 12, unread: 1 })
+    render(<App />)
+    fireEvent.click(await screen.findByRole('button', { name: '通知中心（1 条未读）' }))
+    expect(apiMocks.ackNotices).not.toHaveBeenCalled()
+    await act(async () => { missing(new ApiError(404, '未提供')) })
+    await waitFor(() => expect(apiMocks.ackNotices).toHaveBeenCalledWith(10))
+    apiMocks.noticesHistory.mockResolvedValue(history(11))
+    act(() => { document.dispatchEvent(new Event('visibilitychange')) })
+    expect(await screen.findByText('临时记录11')).toBeInTheDocument()
+    fireEvent.click(bell())
+    fireEvent.click(bell())
+    await waitFor(() => expect(apiMocks.notifications).toHaveBeenCalledTimes(4))
+    apiMocks.noticesHistory.mockResolvedValue({ ...history(12), ack_id: 11 })
+    await act(async () => { ack({ acked: 10, last_id: 11, unread: 1 }) })
+    expect(apiMocks.ackNotices.mock.calls).toEqual([[10], [11]])
+    expect((await screen.findByText('临时记录12')).closest('li')).toHaveClass('is-unread')
+    expect(bell()).toHaveAccessibleName('通知中心（1 条未读）')
+  })
+
+  it('写回执丢失只核对一次，忽略更早的悬挂查询，不自动重发', async () => {
+    let stale!: (rows: InboxNotification[]) => void
+    apiMocks.notifications.mockResolvedValueOnce([row])
+      .mockReturnValueOnce(new Promise(resolve => { stale = resolve }))
+      .mockResolvedValue([{ ...row, feedback: { read: true } }])
+    let reject!: (error: Error) => void
+    apiMocks.markNotificationRead.mockReturnValue(new Promise((_, fail) => { reject = fail }))
+    render(<App />)
+    fireEvent.click(await screen.findByRole('button', { name: '通知中心（1 条未读）' }))
+    const mark = await screen.findByRole('button', { name: '标为已读' })
+    fireEvent.click(mark)
+    fireEvent.click(mark)
+    expect(apiMocks.markNotificationRead).toHaveBeenCalledExactlyOnceWith('n1', true)
+    await act(async () => { reject(new ApiError(504, '超时')) })
+    expect(await screen.findByText(/已读状态未确认/)).toBeInTheDocument()
+    expect(await screen.findByRole('button', { name: '标为未读' })).toBeInTheDocument()
+    await act(async () => { stale([row]) })
+    expect(bell()).toHaveAccessibleName('通知中心')
+    expect(apiMocks.markNotificationRead).toHaveBeenCalledTimes(1)
+    expect(apiMocks.ackNotices).not.toHaveBeenCalled()
+    expect(apiMocks.decide).not.toHaveBeenCalled()
+  })
+
+  it('联网重读持久记录及另一端的已读变化，不重复合并本页动态', async () => {
+    apiMocks.notifications.mockResolvedValueOnce([]).mockResolvedValue([row])
+    render(<App />)
+    await waitFor(() => expect(apiMocks.notifications).toHaveBeenCalledTimes(1))
+    act(() => { window.dispatchEvent(new Event('online')) })
+    fireEvent.click(await screen.findByRole('button', { name: '通知中心（1 条未读）' }))
+    expect(await screen.findAllByText(row.body)).toHaveLength(1)
+    apiMocks.notifications.mockResolvedValue([{ ...row, feedback: { read: true } }])
+    act(() => { document.dispatchEvent(new Event('visibilitychange')) })
+    expect(await screen.findByRole('button', { name: '标为未读' })).toBeInTheDocument()
+    expect(bell()).toHaveAccessibleName('通知中心')
+    expect(apiMocks.markNotificationRead).not.toHaveBeenCalled()
+  })
+
+  it('不在第一页也按通知目标读取；同页换目标失败时不显示旧详情或首项操作', async () => {
+    apiMocks.tasks.mockResolvedValue({ ...EMPTY_TASKS_PAGE, total: 2, next_cursor: 'second',
+      items: [{ ...target, task_id: 'first-task', objective: '第一页任务' }] })
+    apiMocks.notifications.mockResolvedValue([row, { ...row, id: 'n2', task_id: 'gone', body: '已移除的报告' }])
+    apiMocks.task.mockImplementation(async id => {
+      if (id === 'gone') throw new ApiError(404, '任务不可用')
+      return target
+    })
+    render(<App />)
+    fireEvent.click(await screen.findByRole('button', { name: '通知中心（2 条未读）' }))
+    fireEvent.click(await screen.findByRole('button', { name: /文档整理完毕.*查看任务/ }))
+    const detail = within(await screen.findByRole('region', { name: '任务详情' }))
+    expect(await detail.findByRole('heading', { name: '旧任务核对' })).toBeInTheDocument()
+    expect(apiMocks.task).toHaveBeenCalledWith('old-task', expect.any(AbortSignal))
+    fireEvent.change(detail.getByLabelText('人工确认备注'), { target: { value: '只用于旧任务' } })
+    fireEvent.click(bell())
+    fireEvent.click(await screen.findByRole('button', { name: /文档整理完毕.*查看任务/ }))
+    expect(detail.getByLabelText('人工确认备注')).toHaveValue('只用于旧任务')
+    const list = within(screen.getByLabelText('任务列表'))
+    fireEvent.click(await list.findByRole('button', { name: '确认已完成' }))
+    await waitFor(() => expect(apiMocks.taskVerify).toHaveBeenCalledWith('first-task', { verified: true, reason: '人工核验通过' }))
+    expect(detail.getByLabelText('人工确认备注')).toHaveValue('只用于旧任务')
+    fireEvent.click(bell())
+    fireEvent.click(await screen.findByRole('button', { name: /已移除的报告.*查看任务/ }))
+    expect(await screen.findByText('任务不可用')).toBeInTheDocument()
+    expect(screen.queryByRole('heading', { name: '旧任务核对' })).toBeNull()
+    expect(apiMocks.task.mock.calls.some(([id]) => id === 'first-task')).toBe(false)
+    expect(apiMocks.task).toHaveBeenCalledWith('gone', expect.any(AbortSignal))
+    fireEvent.click(bell())
+    fireEvent.click(await screen.findByRole('button', { name: /文档整理完毕.*查看任务/ }))
+    expect(await screen.findByRole('heading', { name: '旧任务核对' })).toBeInTheDocument()
+    expect(apiMocks.decide).not.toHaveBeenCalled()
+    expect(streamMocks.streamTurn).not.toHaveBeenCalled()
+  })
+
+  it('同号摘要不能绕过拒绝或错号，单读成功后恢复可操作的详情', async () => {
+    apiMocks.tasks.mockResolvedValue({ ...EMPTY_TASKS_PAGE, total: 1, items: [target] })
+    apiMocks.notifications.mockResolvedValue([row])
+    apiMocks.task.mockRejectedValueOnce(new ApiError(403, '任务访问被拒绝'))
+      .mockResolvedValueOnce({ ...target, task_id: 'wrong' }).mockResolvedValue(target)
+    render(<App />)
+    fireEvent.click(await screen.findByRole('button', { name: '通知中心（1 条未读）' }))
+    fireEvent.click(await screen.findByRole('button', { name: /文档整理完毕.*查看任务/ }))
+    const list = within(screen.getByLabelText('任务列表'))
+    expect(await screen.findByText('任务访问被拒绝')).toBeInTheDocument()
+    expect(await list.findByRole('button', { name: '确认已完成' })).toBeDisabled()
+    fireEvent.click(list.getByRole('button', { name: /旧任务核对/ }))
+    expect(await screen.findByText(/返回的任务与所选任务不一致/)).toBeInTheDocument()
+    expect(list.getByRole('button', { name: '确认已完成' })).toBeDisabled()
+    expect(screen.queryByLabelText('人工确认备注')).toBeNull()
+    fireEvent.click(screen.getByRole('button', { name: '重试读取' }))
+    expect(await screen.findByLabelText('人工确认备注')).toBeInTheDocument()
+    expect(list.getByRole('button', { name: '确认已完成' })).toBeEnabled()
+    expect(apiMocks.taskVerify).not.toHaveBeenCalled()
+  })
+
+  it.each([false, true])('切走后按任务分别处理迟到拒绝，更晚的成功不可回退：%s', async newer => {
+    const other = { ...target, task_id: 'other', objective: '另一项任务' }
+    let reject!: (error: Error) => void
+    apiMocks.tasks.mockResolvedValue({ ...EMPTY_TASKS_PAGE, total: 2, items: [target, other] })
+    apiMocks.notifications.mockResolvedValue([row])
+    apiMocks.task.mockReturnValueOnce(new Promise((_, fail) => { reject = fail }))
+      .mockImplementation(async id => id === 'other' ? other : target)
+    render(<App />)
+    fireEvent.click(await screen.findByRole('button', { name: '通知中心（1 条未读）' }))
+    fireEvent.click(await screen.findByRole('button', { name: /文档整理完毕.*查看任务/ }))
+    const list = within(screen.getByLabelText('任务列表'))
+    fireEvent.click(await list.findByRole('button', { name: /另一项任务/ }))
+    expect(await screen.findByRole('heading', { name: '另一项任务' })).toBeInTheDocument()
+    const pick = list.getByRole('button', { name: /旧任务核对/ })
+    const quick = within(pick.closest('article')!).getByRole('button', { name: '确认已完成' })
+    expect(quick).toBeDisabled()
+    if (newer) {
+      fireEvent.click(pick)
+      expect(await screen.findByRole('heading', { name: '旧任务核对' })).toBeInTheDocument()
+    }
+    await act(async () => { reject(new ApiError(403, '旧读取被拒绝')) })
+    if (newer) expect(quick).toBeEnabled()
+    else expect(quick).toBeDisabled()
+    expect(screen.getByRole('heading', { name: newer ? '旧任务核对' : '另一项任务' })).toBeInTheDocument()
+    expect(apiMocks.taskVerify).not.toHaveBeenCalled()
+  })
+
+  it('快捷确认回执不明后按目标单读，成功刷新列表不能抹去错误或动用其他备注', async () => {
+    const other = { ...target, task_id: 'other', objective: '另一项任务' }
+    apiMocks.tasks.mockResolvedValue({ ...EMPTY_TASKS_PAGE, total: 1, items: [other] })
+    apiMocks.notifications.mockResolvedValue([row])
+    apiMocks.task.mockImplementation(async id => {
+      if (id === 'other') throw new ApiError(403, '目标已不可用')
+      return target
+    })
+    apiMocks.taskVerify.mockRejectedValue(new ApiError(504, '回执超时'))
+    render(<App />)
+    fireEvent.click(await screen.findByRole('button', { name: '通知中心（1 条未读）' }))
+    fireEvent.click(await screen.findByRole('button', { name: /文档整理完毕.*查看任务/ }))
+    fireEvent.change(await screen.findByLabelText('人工确认备注'), { target: { value: '保留备注' } })
+    const list = within(screen.getByLabelText('任务列表'))
+    fireEvent.click(await list.findByRole('button', { name: '确认已完成' }))
+    await waitFor(() => expect(apiMocks.task).toHaveBeenCalledWith('other', expect.any(AbortSignal)))
+    expect(await screen.findByText(/另一项任务：回执超时/)).toBeInTheDocument()
+    await waitFor(() => expect(screen.getByRole('button', { name: '人工确认已完成' })).toBeEnabled())
+    expect(await list.findByRole('button', { name: '确认已完成' })).toBeDisabled()
+    expect(screen.getByLabelText('人工确认备注')).toHaveValue('保留备注')
+    expect(apiMocks.taskVerify).toHaveBeenCalledExactlyOnceWith('other', { verified: true, reason: '人工核验通过' })
+  })
+})
+
+describe('待办按本次打开的会话核对', () => {
+  const request = { ...APPROVAL, must_confirm: false, rememberable: true, rememberable_known: true }
+  const question = { session_id: 's1', question_id: 'q1', questions: [{ question: '要保留哪些目录？' }] }
+
+  it('恢复历史 ask 档位前不使用默认 allow 提交决定', async () => {
+    window.history.replaceState({}, '', '/?session=s1&permission=allow')
+    let release!: (detail: SessionDetail) => void
+    apiMocks.getSession.mockReturnValueOnce(new Promise<SessionDetail>(resolve => { release = resolve }))
+    apiMocks.approvals.mockResolvedValue([request])
+    render(<App />)
+    await waitFor(() => expect(apiMocks.getSession).toHaveBeenCalled())
+    expect(apiMocks.decide).not.toHaveBeenCalled()
+    await act(async () => { release(detailWith([ev(1, 'turn/start', { permission: 'ask' })])) })
+    expect(await screen.findByRole('dialog')).toBeInTheDocument()
+    expect(screen.getByRole('combobox', { name: '操作权限' })).toHaveValue('ask')
+    expect(apiMocks.decide).not.toHaveBeenCalled()
+  })
+
+  it('待办明确要求逐次确认或旧事件缺失字段时，历史记录不能放宽权限', async () => {
+    window.history.replaceState({}, '', '/?session=s1&permission=allow')
+    apiMocks.getSession.mockResolvedValue(detailWith([
+      ev(1, 'approval/asked', { tool_call_id: 'call_1', must_confirm: false }),
+      ev(2, 'approval/asked', { tool_call_id: 'call_2' }),
+    ]))
+    apiMocks.approvals.mockResolvedValue([
+      { ...request, must_confirm: true }, { ...APPROVAL, tool_call_id: 'call_2' },
+    ])
+    render(<App />)
+    const dialog = await screen.findByRole('dialog')
+    expect(within(dialog).getByText('必须逐次确认')).toBeInTheDocument()
+    expect(within(dialog).queryByRole('button', { name: '本会话全部允许' })).toBeNull()
+    expect(apiMocks.decide).not.toHaveBeenCalled()
+  })
+
+  it('同名工具调用按授权记录逐个处理，另一端已决定时只重查不重发', async () => {
+    window.history.replaceState({}, '', '/?session=s1&permission=ask')
+    const first = { ...request, id: 'record-a', output_session: 'member-a' }
+    const second = { ...request, id: 'record-b', output_session: 'member-b' }
+    apiMocks.getSession.mockResolvedValue(detailWith([], { pending_approvals: [first, second] }))
+    apiMocks.approvals.mockResolvedValueOnce([first, second]).mockResolvedValue([])
+    apiMocks.decide.mockResolvedValueOnce({ resolved: true }).mockRejectedValueOnce(new ApiError(409, '已处理'))
+    render(<App />)
+    fireEvent.click(within(await screen.findByRole('dialog')).getByRole('button', { name: '拒绝' }))
+    await screen.findByText('1 个待审批')
+    expect(apiMocks.decide).toHaveBeenNthCalledWith(1, 's1', 'record-a', false, undefined)
+    fireEvent.click(within(screen.getByRole('dialog')).getByRole('button', { name: '本会话全部允许' }))
+    await waitFor(() => expect(screen.queryByRole('dialog')).toBeNull())
+    expect(apiMocks.decide).toHaveBeenNthCalledWith(2, 's1', 'record-b', true, 'allowed for session')
+    expect(apiMocks.decide).toHaveBeenCalledTimes(2)
+    expect(apiMocks.approvals).toHaveBeenCalledTimes(2)
+    expect(screen.queryByText(/个待审批/)).toBeNull()
+    expect(screen.getByRole('combobox', { name: '操作权限' })).toHaveValue('ask')
+  })
+
+  it('同一调用号下，旧事件的 false 不补到缺少确认标志的另一条授权', async () => {
+    window.history.replaceState({}, '', '/?session=s1&permission=allow')
+    apiMocks.getSession.mockResolvedValue(detailWith([
+      ev(1, 'approval/asked', { tool_call_id: 'call_1', must_confirm: false }),
+    ]))
+    apiMocks.approvals.mockResolvedValue([{ ...request, id: 'a' }, { ...APPROVAL, id: 'b' }])
+    apiMocks.decide.mockResolvedValue({ resolved: true })
+    render(<App />)
+    const dialog = await screen.findByRole('dialog')
+    expect(within(dialog).getByText('审批元信息未知')).toBeInTheDocument()
+    expect(apiMocks.decide).toHaveBeenCalledExactlyOnceWith('s1', 'a', true, 'allowed by permission=allow')
+  })
+
+  it('新轮询先展示在途审批，旧自动决定成功时按记录撤下，不能重复决定', async () => {
+    window.history.replaceState({}, '', '/?session=s1&permission=allow')
+    apiMocks.getSession.mockResolvedValue(detailWith([]))
+    apiMocks.approvals.mockResolvedValue([{ ...request, id: 'a' }])
+    let release!: (result: { resolved: boolean }) => void
+    apiMocks.decide.mockReturnValueOnce(new Promise(resolve => { release = resolve }))
+    render(<App />)
+    await waitFor(() => expect(apiMocks.decide).toHaveBeenCalledTimes(1))
+    act(() => streamMocks.streamNotices.mock.calls[0][0].onFrame({
+      type: 'task/approval-requested', data: { session_id: 's1', tool_call_id: 'call_1' },
+    }))
+    const dialog = await screen.findByRole('dialog')
+    fireEvent.click(within(dialog).getByRole('button', { name: '允许' }))
+    await act(async () => { release({ resolved: true }) })
+    expect(screen.queryByRole('dialog')).toBeNull()
+    expect(apiMocks.decide).toHaveBeenCalledExactlyOnceWith('s1', 'a', true, 'allowed by permission=allow')
+  })
+
+  it('本会话全部允许不写入新会话默认权限，也不替下一会话提交审批', async () => {
+    window.history.replaceState({}, '', '/?session=s1&permission=ask')
+    localStorage.setItem('ua.permission', 'ask')
+    const other = { ...META, session_id: 's2', title: '另一个项目', cwd: '/other' }
+    apiMocks.listSessions.mockResolvedValue([META, other])
+    apiMocks.getSession.mockImplementation(async id => detailWith([], { meta: id === 's2' ? other : META }))
+    apiMocks.approvals.mockImplementation(async id => [{ ...request, id: `record-${id}` }])
+    apiMocks.decide.mockResolvedValue({ resolved: true })
+    render(<App />)
+    fireEvent.click(within(await screen.findByRole('dialog')).getByText('本会话全部允许'))
+    await waitFor(() => expect(screen.getByRole('combobox', { name: '操作权限' })).toHaveValue('allow'))
+    expect(localStorage.getItem('ua.permission')).toBe('ask')
+    const sidebar = within(screen.getByRole('complementary', { name: '会话' }))
+    fireEvent.click(await sidebar.findByText('另一个项目'))
+    await waitFor(() => expect(apiMocks.approvals).toHaveBeenCalledWith('s2'))
+    expect(await screen.findByRole('dialog')).toBeInTheDocument()
+    expect(screen.getByRole('combobox', { name: '操作权限' })).toHaveValue('ask')
+    expect(apiMocks.decide).toHaveBeenCalledTimes(1)
+  })
+
+  it('切走再切回时，旧审批成功回执不改变新页面的档位和待办', async () => {
+    window.history.replaceState({}, '', '/?session=s1&permission=ask')
+    const other = { ...META, session_id: 's2', title: '另一个项目', cwd: '/other' }
+    apiMocks.listSessions.mockResolvedValue([META, other])
+    apiMocks.getSession.mockImplementation(async id => detailWith([], { meta: id === 's2' ? other : META }))
+    apiMocks.approvals.mockImplementation(async id => id === 's1' ? [request] : [])
+    let release!: (result: { resolved: boolean }) => void
+    apiMocks.decide.mockReturnValueOnce(new Promise(resolve => { release = resolve }))
+    render(<App />)
+    fireEvent.click(within(await screen.findByRole('dialog')).getByText('本会话全部允许'))
+    await waitFor(() => expect(apiMocks.decide).toHaveBeenCalledTimes(1))
+    const sidebar = within(screen.getByRole('complementary', { name: '会话' }))
+    fireEvent.click(await sidebar.findByText('另一个项目'))
+    await waitFor(() => expect(apiMocks.approvals).toHaveBeenCalledWith('s2'))
+    expect(screen.queryByRole('dialog')).toBeNull()
+    fireEvent.click(await sidebar.findByText(META.title!))
+    await screen.findByRole('dialog')
+    await act(async () => { release({ resolved: true }) })
+    expect(screen.getByRole('combobox', { name: '操作权限' })).toHaveValue('ask')
+    expect(screen.getByRole('dialog')).toBeInTheDocument()
+    expect(apiMocks.decide).toHaveBeenCalledTimes(1)
+  })
+
+  it('回答只提交一次，回执 ID 不符时重查并保留答案，确认后忽略迟到的旧轮询', async () => {
+    window.history.replaceState({}, '', '/?session=s1')
+    apiMocks.getSession.mockResolvedValue(detailWith([], { pending_questions: [question] }))
+    let stale!: (rows: typeof question[]) => void
+    apiMocks.questions.mockReturnValueOnce(new Promise(resolve => { stale = resolve })).mockResolvedValue([question])
+    let release!: (result: { resolved: boolean; question_id: string }) => void
+    apiMocks.answerQuestion.mockReturnValueOnce(new Promise(resolve => { release = resolve }))
+      .mockResolvedValue({ resolved: true, question_id: 'q1' })
+    render(<App />)
+    const input = await screen.findByLabelText('要保留哪些目录？')
+    fireEvent.change(input, { target: { value: 'docs' } })
+    const submit = screen.getByRole('button', { name: '提交' })
+    fireEvent.click(submit)
+    fireEvent.click(submit)
+    expect(apiMocks.answerQuestion).toHaveBeenCalledExactlyOnceWith('s1', 'q1', ['docs'])
+    await act(async () => { release({ resolved: true, question_id: 'other' }) })
+    expect(apiMocks.questions).toHaveBeenCalledTimes(2)
+    expect(screen.getByLabelText('要保留哪些目录？')).toHaveValue('docs')
+    fireEvent.click(submit)
+    await waitFor(() => expect(screen.queryByRole('dialog')).toBeNull())
+    await act(async () => { stale([question]) })
+    expect(screen.queryByRole('dialog')).toBeNull()
+    expect(apiMocks.answerQuestion).toHaveBeenCalledTimes(2)
+  })
+
+  it('成功的回答回执本身使更早发起的待答轮询失效', async () => {
+    window.history.replaceState({}, '', '/?session=s1')
+    apiMocks.getSession.mockResolvedValue(detailWith([], { pending_questions: [question] }))
+    let stale!: (rows: typeof question[]) => void
+    apiMocks.questions.mockReturnValueOnce(new Promise(resolve => { stale = resolve }))
+    apiMocks.answerQuestion.mockResolvedValue({ resolved: true, question_id: 'q1' })
+    render(<App />)
+    const input = await screen.findByLabelText('要保留哪些目录？')
+    await waitFor(() => expect(apiMocks.questions).toHaveBeenCalledTimes(1))
+    fireEvent.change(input, { target: { value: 'src' } })
+    fireEvent.click(screen.getByRole('button', { name: '提交' }))
+    await waitFor(() => expect(screen.queryByRole('dialog')).toBeNull())
+    await act(async () => { stale([question]) })
+    expect(screen.queryByRole('dialog')).toBeNull()
+    expect(apiMocks.answerQuestion).toHaveBeenCalledExactlyOnceWith('s1', 'q1', ['src'])
+    expect(apiMocks.questions).toHaveBeenCalledTimes(1)
+  })
+
+  it('上一题的迟到回执不撤销下一题的稍后回答', async () => {
+    window.history.replaceState({}, '', '/?session=s1')
+    apiMocks.getSession.mockResolvedValue(detailWith([], { pending_questions: [question] }))
+    let next!: (rows: typeof question[]) => void
+    apiMocks.questions.mockReturnValueOnce(new Promise(resolve => { next = resolve }))
+    let release!: (result: { resolved: boolean; question_id: string }) => void
+    apiMocks.answerQuestion.mockReturnValueOnce(new Promise(resolve => { release = resolve }))
+    render(<App />)
+    const input = await screen.findByLabelText('要保留哪些目录？')
+    fireEvent.change(input, { target: { value: 'src' } })
+    fireEvent.click(screen.getByRole('button', { name: '提交' }))
+    await act(async () => { next([{ ...question, question_id: 'q2', questions: [{ question: '还需要报告吗？' }] }]) })
+    expect(await screen.findByLabelText('还需要报告吗？')).toBeInTheDocument()
+    fireEvent.click(screen.getByRole('button', { name: '稍后回答' }))
+    expect(screen.queryByRole('dialog')).toBeNull()
+    await act(async () => { release({ resolved: true, question_id: 'q1' }) })
+    expect(screen.queryByRole('dialog')).toBeNull()
+    expect(apiMocks.answerQuestion).toHaveBeenCalledExactlyOnceWith('s1', 'q1', ['src'])
+  })
+})
+
+describe('停止请求与服务端事实', () => {
+  function holdStreams() {
+    const turns = new Map<string, {
+      signal: AbortSignal
+      frame: (frame: StreamFrame) => void
+      finish: () => void
+    }>()
+    streamMocks.streamTurn.mockImplementation(
+      (id: string, _text: string, options: {
+        onFrame: (frame: StreamFrame) => void
+        signal: AbortSignal
+      }) => new Promise<void>((resolve) => {
+        turns.set(id, { signal: options.signal, frame: options.onFrame, finish: resolve })
+        options.onFrame({ type: 'agent/turn-start', data: { turn: 1, permission: 'ask' } })
+      }),
+    )
+    return turns
+  }
+
+  async function finishStreams(turns: ReturnType<typeof holdStreams>) {
+    await act(async () => {
+      for (const turn of turns.values()) {
+        turn.frame({ type: 'agent/turn-end', data: { turn: 1, reason: 'cancelled', steps: 1 } })
+        turn.finish()
+      }
+    })
+  }
+
+  it('停止请求失败仍观察真实流并明确提示失败', async () => {
+    window.history.replaceState({}, '', '/?session=s1')
+    apiMocks.getSession.mockResolvedValue(detailWith([]))
+    apiMocks.cancel.mockRejectedValue(new Error('cancel failed'))
+    const turns = holdStreams()
+    render(<App />)
+    try {
+      await waitFor(() => expect(apiMocks.getSession).toHaveBeenCalled())
+      await userEvent.setup().type(screen.getByLabelText('输入消息'), '继续{Enter}')
+      await waitFor(() => expect(turns.has('s1')).toBe(true))
+      fireEvent.click(screen.getByRole('button', { name: '停止生成' }))
+      await waitFor(() => expect(apiMocks.cancel).toHaveBeenCalledWith('s1'))
+      await act(async () => { await Promise.resolve() })
+      expect(turns.get('s1')!.signal.aborted).toBe(false)
+      expect(await screen.findByText(/停止请求未确认.*cancel failed/)).toBeInTheDocument()
+      expect(screen.getByRole('button', { name: '停止生成' })).toBeInTheDocument()
+    } finally {
+      await finishStreams(turns)
+    }
+  })
+
+  it('停止请求去重，受理后等待真实结束而不提前断开流', async () => {
+    window.history.replaceState({}, '', '/?session=s1')
+    apiMocks.getSession.mockResolvedValue(detailWith([]))
+    let accept!: (result: { cancelled: boolean }) => void
+    apiMocks.cancel.mockImplementation(() => new Promise(resolve => { accept = resolve }))
+    const turns = holdStreams()
+    render(<App />)
+    try {
+      await waitFor(() => expect(apiMocks.getSession).toHaveBeenCalled())
+      await userEvent.setup().type(screen.getByLabelText('输入消息'), '继续{Enter}')
+      await waitFor(() => expect(turns.has('s1')).toBe(true))
+      const stop = screen.getByRole('button', { name: '停止生成' })
+      fireEvent.click(stop)
+      fireEvent.click(stop)
+      expect(apiMocks.cancel).toHaveBeenCalledTimes(1)
+      await act(async () => { accept({ cancelled: true }) })
+      expect(turns.get('s1')!.signal.aborted).toBe(false)
+      expect(screen.getByText(/停止请求已受理.*等待服务端/)).toBeInTheDocument()
+      expect(screen.getByRole('button', { name: '停止生成' })).toBeInTheDocument()
+    } finally {
+      await finishStreams(turns)
+    }
+    await waitFor(() => expect(screen.queryByRole('button', { name: '停止生成' })).toBeNull())
+  })
+
+  it.each(['success', 'failure'] as const)('旧会话停止回包%s不影响新会话的流', async (outcome) => {
+    window.history.replaceState({}, '', '/?session=s1')
+    const other = { ...META, session_id: 's2', title: '另一个项目', cwd: '/other' }
+    apiMocks.listSessions.mockResolvedValue([META, other])
+    apiMocks.getSession.mockImplementation(async id => ({
+      ...detailWith([]), meta: id === 's2' ? other : META,
+    }))
+    let accept!: (result: { cancelled: boolean }) => void
+    let reject!: (error: Error) => void
+    apiMocks.cancel.mockImplementation(() => new Promise((resolve, fail) => {
+      accept = resolve
+      reject = fail
+    }))
+    const turns = holdStreams()
+    render(<App />)
+    try {
+      await waitFor(() => expect(apiMocks.getSession).toHaveBeenCalled())
+      await userEvent.setup().type(screen.getByLabelText('输入消息'), '第一轮{Enter}')
+      await waitFor(() => expect(turns.has('s1')).toBe(true))
+      fireEvent.click(screen.getByRole('button', { name: '停止生成' }))
+      await waitFor(() => expect(apiMocks.cancel).toHaveBeenCalledWith('s1'))
+      const sidebar = within(screen.getByRole('complementary', { name: '会话' }))
+      fireEvent.click(await sidebar.findByText('另一个项目'))
+      await waitFor(() => expect(apiMocks.getSession).toHaveBeenCalledWith('s2', expect.anything()))
+      await userEvent.setup().type(screen.getByLabelText('输入消息'), '第二轮{Enter}')
+      await waitFor(() => expect(turns.has('s2')).toBe(true))
+      await act(async () => {
+        if (outcome === 'success') accept({ cancelled: true })
+        else reject(new Error('old cancel failed'))
+      })
+      expect(turns.get('s2')!.signal.aborted).toBe(false)
+      expect(screen.getByRole('button', { name: '停止生成' })).toBeInTheDocument()
+      expect(screen.queryByText(/old cancel failed/)).toBeNull()
+      expect(screen.queryByText(/停止请求已受理/)).toBeNull()
+      expect(apiMocks.cancel).toHaveBeenCalledTimes(1)
+    } finally {
+      await finishStreams(turns)
+    }
+  })
+})
+
+// FE-ROOT-003 and FE-DRAFT-002 regressions authored in this increment; NOT_RUN.
+describe('App: browse-root recovery and send receipt boundaries', () => {
+  function projectFixtures() {
+    const first = { ...META, cwd: '/repo' }
+    const other = { ...META, session_id: 's2', title: '另一个项目', cwd: '/other' }
+    apiMocks.listSessions.mockResolvedValue([first, other])
+    apiMocks.getSession.mockImplementation(async (id: string) => detailWith(HISTORY_EVENTS, {
+      meta: id === 's2' ? other : first,
+    }))
+    apiMocks.file.mockResolvedValue({
+      kind: 'text', content: 'other-root-content', size: 18, lines: 1, mime: 'text/plain', truncated: false,
+    })
+  }
+
+  it.each([false, true])('restores an explicitly browsed root different from session cwd after remount, file=%s', async file => {
+    window.history.replaceState({}, '', '/?session=s1')
+    projectFixtures()
+    const view = render(<App />)
+    const otherGroup = await screen.findByTitle('项目：other')
+    fireEvent.contextMenu(otherGroup)
+    fireEvent.click(within(await screen.findByRole('menu', { name: 'other 工作区操作' })).getByRole('menuitem', { name: '查看文件' }))
+    let pane = await screen.findByRole('region', { name: '代码工作区' })
+    await within(pane).findByText('README.md')
+    expect(apiMocks.tree).toHaveBeenCalledWith('.', '/other')
+    if (file) {
+      fireEvent.click(within(pane).getByText('README.md'))
+      await waitFor(() => expect(apiMocks.file).toHaveBeenCalledWith('README.md', '/other'))
+    }
+    const deepLink = new URL(window.location.href)
+    expect(deepLink.searchParams.get('root')).toBe('/other')
+    expect(deepLink.searchParams.get('session')).toBe('s1')
+    expect(deepLink.searchParams.get(file ? 'file' : 'browse')).toBe(file ? 'README.md' : '1')
+    view.unmount()
+    apiMocks.tree.mockClear()
+    apiMocks.file.mockClear()
+    render(<App />)
+    pane = await screen.findByRole('region', { name: '代码工作区' })
+    // Preview links initially collapse the tree; explicitly reopen it before asserting its request scope.
+    if (file) fireEvent.click(within(pane).getByTitle('项目'))
+    await waitFor(() => expect(apiMocks.tree).toHaveBeenCalledWith('.', '/other'))
+    if (file) {
+      await waitFor(() => expect(apiMocks.file).toHaveBeenCalledWith('README.md', '/other'))
+      expect(await within(pane).findByLabelText('编辑代码')).toHaveValue('other-root-content')
+      expect(apiMocks.file).not.toHaveBeenCalledWith('README.md', '/repo')
+    }
+    expect(apiMocks.switchWorkspace).not.toHaveBeenCalled()
+    expect(new URL(window.location.href).searchParams.get('session')).toBe('s1')
+  })
+
+  it.each(['close', 'header', 'session'])('clears an explicit root through the existing %s lifecycle', async action => {
+    window.history.replaceState({}, '', '/?session=s1&file=README.md&root=%2Fother')
+    projectFixtures()
+    render(<App />)
+    await waitFor(() => expect(apiMocks.file).toHaveBeenCalledWith('README.md', '/other'))
+    await screen.findByText('另一个项目')
+    if (action === 'close') fireEvent.click(screen.getByRole('button', { name: '关闭代码工作区' }))
+    if (action === 'header') fireEvent.click(screen.getByRole('button', { name: '浏览工作区文件' }))
+    if (action === 'session') fireEvent.click(screen.getByText('另一个项目'))
+    expect(new URL(window.location.href).searchParams.has('root')).toBe(false)
+    expect(new URL(window.location.href).searchParams.has('file')).toBe(false)
+    if (action === 'header') {
+      expect(new URL(window.location.href).searchParams.get('browse')).toBe('1')
+      await waitFor(() => expect(apiMocks.tree).toHaveBeenCalledWith('.', '/repo'))
+    } else {
+      expect(screen.queryByRole('region', { name: '代码工作区' })).toBeNull()
+      expect(new URL(window.location.href).searchParams.has('browse')).toBe(false)
+    }
+  })
+
+  it('keeps the home draft if session creation fails and never attempts a message POST', async () => {
+    window.history.replaceState({}, '', '/')
+    apiMocks.createSession.mockRejectedValue(new Error('新建失败'))
+    render(<App />)
+    const input = screen.getByLabelText('输入消息')
+    fireEvent.change(input, { target: { value: '首页未发送内容' } })
+    fireEvent.keyDown(input, { key: 'Enter' })
+    await screen.findByText(/草稿与附件已保留/)
+    expect(screen.getByLabelText('输入消息')).toHaveValue('首页未发送内容')
+    expect(apiMocks.createSession).toHaveBeenCalledTimes(1)
+    expect(streamMocks.streamTurn).not.toHaveBeenCalled()
+  })
+
+  it.each(['reject', 'error-notice'])('keeps a session draft after %s without replaying the POST', async mode => {
+    window.history.replaceState({}, '', '/?session=s1')
+    if (mode === 'reject') streamMocks.streamTurn.mockRejectedValue(new Error('请求未确认'))
+    else streamMocks.streamTurn.mockImplementation(async (_id, _text, { onFrame }) => {
+      onFrame({ type: 'agent/notice', data: { text: '这一轮没跑起来', source: 'error' } })
+    })
+    render(<App />)
+    await waitFor(() => expect(apiMocks.getSession).toHaveBeenCalled())
+    const input = screen.getByLabelText('输入消息')
+    fireEvent.change(input, { target: { value: '失败后还在的文字' } })
+    fireEvent.keyDown(input, { key: 'Enter' })
+    await screen.findByText(/草稿与附件已保留/)
+    expect(input).toHaveValue('失败后还在的文字')
+    expect(streamMocks.streamTurn).toHaveBeenCalledTimes(1)
+  })
+
+  it('releases only the submitted draft on durable turn-start, while generation is still running', async () => {
+    window.history.replaceState({}, '', '/?session=s1')
+    let onFrame!: (frame: StreamFrame) => void
+    let release!: () => void
+    streamMocks.streamTurn.mockImplementation(async (_id, _text, options) => {
+      onFrame = options.onFrame
+      await new Promise<void>(resolve => { release = resolve })
+    })
+    render(<App />)
+    await waitFor(() => expect(apiMocks.getSession).toHaveBeenCalled())
+    const input = screen.getByLabelText('输入消息')
+    fireEvent.change(input, { target: { value: '提交内容' } })
+    fireEvent.keyDown(input, { key: 'Enter' })
+    try {
+      await waitFor(() => expect(streamMocks.streamTurn).toHaveBeenCalledTimes(1))
+      expect(input).toHaveValue('提交内容')
+      fireEvent.keyDown(input, { key: 'Enter' })
+      expect(apiMocks.steer).not.toHaveBeenCalled()
+      await act(async () => { onFrame({ type: 'agent/turn-start', data: { turn: 2, permission: 'ask' } }) })
+      await waitFor(() => expect(input).toHaveValue(''))
+      expect(screen.getByRole('button', { name: '停止生成' })).toBeInTheDocument()
+      fireEvent.change(input, { target: { value: '生成期间的新草稿' } })
+      await act(async () => {
+        onFrame({ type: 'agent/turn-end', data: { turn: 2, reason: 'completed' } })
+        release()
+      })
+      expect(input).toHaveValue('生成期间的新草稿')
+    } finally {
+      release?.()
+    }
+  })
+
+  it.each([false, true])('home auto-creation retains/transfers the same draft until a real receipt, accepted=%s', async accepted => {
+    window.history.replaceState({}, '', '/')
+    const created = { ...META, session_id: 'created', title: '新会话', personal: true, cwd: null }
+    apiMocks.createSession.mockResolvedValue(created)
+    apiMocks.getSession.mockResolvedValue(detailWith([], { meta: created }))
+    apiMocks.listSessions.mockResolvedValue([created])
+    let onFrame!: (frame: StreamFrame) => void
+    let release!: () => void
+    streamMocks.streamTurn.mockImplementation(async (_id, _text, options) => {
+      onFrame = options.onFrame
+      await new Promise<void>(resolve => { release = resolve })
+    })
+    render(<App />)
+    fireEvent.change(screen.getByLabelText('输入消息'), { target: { value: '首页转会话' } })
+    fireEvent.keyDown(screen.getByLabelText('输入消息'), { key: 'Enter' })
+    try {
+      await waitFor(() => expect(streamMocks.streamTurn).toHaveBeenCalledTimes(1))
+      expect(new URL(window.location.href).searchParams.get('session')).toBe('created')
+      expect(screen.getByLabelText('输入消息')).toHaveValue('首页转会话')
+      await act(async () => {
+        if (accepted) onFrame({ type: 'agent/turn-start', data: { turn: 1, permission: 'allow' } })
+        else onFrame({ type: 'agent/notice', data: { text: '运行前失败', source: 'error' } })
+        release()
+      })
+      await waitFor(() => expect(screen.getByLabelText('输入消息')).toHaveValue(accepted ? '' : '首页转会话'))
+      expect(streamMocks.streamTurn).toHaveBeenCalledTimes(1)
+      expect(apiMocks.createSession).toHaveBeenCalledTimes(1)
+    } finally {
+      release?.()
+    }
+  })
+
+  it.each([320, 390])('mobile %spx deep-link/remount/return reuses the real file panel and preserves chat draft', async width => {
+    vi.stubGlobal('matchMedia', vi.fn((query: string) => ({
+      matches: query.includes('max-width') && width <= 720, media: query,
+      addEventListener: vi.fn(), removeEventListener: vi.fn(), addListener: vi.fn(), removeListener: vi.fn(),
+    })))
+    window.history.replaceState({}, '', '/?session=s1&file=README.md&root=%2Fother')
+    projectFixtures()
+    const first = render(<App />)
+    await waitFor(() => expect(apiMocks.file).toHaveBeenCalledWith('README.md', '/other'))
+    expect(await screen.findByRole('region', { name: '代码工作区' })).toBeInTheDocument()
+    first.unmount()
+    apiMocks.file.mockClear()
+    render(<App />)
+    await waitFor(() => expect(apiMocks.file).toHaveBeenCalledWith('README.md', '/other'))
+    // File loading is independent from URL session hydration; edit only the restored session's composer.
+    await screen.findByText('好，我来查。')
+    const input = screen.getByLabelText('输入消息')
+    fireEvent.change(input, { target: { value: '返回聊天后继续编辑' } })
+    fireEvent.click(screen.getByRole('button', { name: '关闭代码工作区' }))
+    expect(screen.queryByRole('region', { name: '代码工作区' })).toBeNull()
+    expect(screen.getByLabelText('输入消息')).toBe(input)
+    expect(input).toHaveValue('返回聊天后继续编辑')
+    const url = new URL(window.location.href)
+    expect(url.searchParams.get('session')).toBe('s1')
+    for (const key of ['file', 'browse', 'root']) expect(url.searchParams.has(key)).toBe(false)
+    expect(apiMocks.switchWorkspace).not.toHaveBeenCalled()
+    expect(streamMocks.streamTurn).not.toHaveBeenCalled()
+  })
+
+  it('ignores legacy terminal-open preference; only explicit open creates a PTY and remount never restores it', async () => {
+    window.history.replaceState({}, '', '/?session=s1')
+    localStorage.setItem('ua.terminal.open', '1')
+    projectFixtures()
+    const first = render(<App />)
+    await waitFor(() => expect(apiMocks.getSession).toHaveBeenCalled())
+    expect(terminalLifecycle.opened).not.toHaveBeenCalled()
+    fireEvent.keyDown(window, { key: '`', ctrlKey: true })
+    expect(screen.getByTestId('terminal-boundary')).toHaveTextContent('/repo')
+    expect(terminalLifecycle.opened).toHaveBeenCalledTimes(1)
+    first.unmount()
+    expect(terminalLifecycle.closed).toHaveBeenCalledTimes(1)
+    render(<App />)
+    await waitFor(() => expect(apiMocks.getSession).toHaveBeenCalledTimes(2))
+    expect(screen.queryByTestId('terminal-boundary')).toBeNull()
+    expect(terminalLifecycle.opened).toHaveBeenCalledTimes(1)
+  })
+
+  it.each(['session', 'settings', 'teams', 'browse-root'])('closes the editor PTY on %s without silently creating a replacement', async action => {
+    window.history.replaceState({}, '', '/?session=s1&file=README.md')
+    projectFixtures()
+    render(<App />)
+    await waitFor(() => expect(apiMocks.file).toHaveBeenCalledWith('README.md', '/repo'))
+    await screen.findByText('另一个项目')
+    fireEvent.keyDown(window, { key: '`', ctrlKey: true })
+    expect(screen.getByTestId('terminal-boundary')).toBeInTheDocument()
+    if (action === 'session') fireEvent.click(screen.getByText('另一个项目'))
+    if (action === 'settings') {
+      fireEvent.click(screen.getByRole('button', { name: '设置' }))
+      fireEvent.keyDown(document, { key: 'Escape' })
+    }
+    if (action === 'teams') fireEvent.click(screen.getAllByRole('button', { name: '团队工作台' })[0])
+    if (action === 'browse-root') {
+      fireEvent.contextMenu(screen.getByTitle('项目：other'))
+      fireEvent.click(within(await screen.findByRole('menu', { name: 'other 工作区操作' })).getByRole('menuitem', { name: '查看文件' }))
+      await waitFor(() => expect(apiMocks.tree).toHaveBeenCalledWith('.', '/other'))
+    }
+    expect(screen.queryByTestId('terminal-boundary')).toBeNull()
+    expect(terminalLifecycle.opened).toHaveBeenCalledTimes(1)
+    expect(terminalLifecycle.closed).toHaveBeenCalledTimes(1)
+    if (action === 'teams') {
+      fireEvent.keyDown(window, { key: '`', ctrlKey: true })
+      expect(screen.queryByTestId('terminal-boundary')).toBeNull()
+      expect(terminalLifecycle.opened).toHaveBeenCalledTimes(1)
+      expect(terminalLifecycle.closed).toHaveBeenCalledTimes(1)
+      fireEvent.click(screen.getByRole('button', { name: '普通对话' }))
+      expect(screen.queryByTestId('terminal-boundary')).toBeNull()
+      expect(terminalLifecycle.opened).toHaveBeenCalledTimes(1)
+      fireEvent.keyDown(window, { key: '`', metaKey: true })
+      expect(terminalLifecycle.opened).toHaveBeenCalledTimes(2)
+    }
+    expect(apiMocks.switchWorkspace).not.toHaveBeenCalled()
+  })
+
+  it('drops the group PTY on full monitor and ignores shortcuts until chat is interactive', async () => {
+    window.history.replaceState({}, '', '/?session=s1')
+    const meta = { ...META, kind: 'group' as const, cwd: '/repo' }
+    apiMocks.listSessions.mockResolvedValue([meta])
+    apiMocks.getSession.mockResolvedValue(detailWith(HISTORY_EVENTS, { meta }))
+    render(<App />)
+    await screen.findByText('好，我来查。')
+    fireEvent.click(await screen.findByTitle('资源监控'))
+    fireEvent.keyDown(window, { key: '`', ctrlKey: true })
+    expect(terminalLifecycle.opened).toHaveBeenCalledTimes(1)
+    fireEvent.click(screen.getByTitle('展开全景看板'))
+    expect(terminalLifecycle.closed).toHaveBeenCalledTimes(1)
+    fireEvent.keyDown(window, { key: '`', metaKey: true })
+    expect(screen.queryByTestId('terminal-boundary')).toBeNull()
+    fireEvent.click(screen.getByTitle('切回侧栏'))
+    expect(screen.queryByTestId('terminal-boundary')).toBeNull()
+    expect(terminalLifecycle.opened).toHaveBeenCalledTimes(1)
+    fireEvent.keyDown(window, { key: '`', ctrlKey: true })
+    expect(terminalLifecycle.opened).toHaveBeenCalledTimes(2)
+  })
+
+  it('successful session workspace change closes the dock PTY before the new file context is mounted', async () => {
+    window.history.replaceState({}, '', '/?session=s1')
+    projectFixtures()
+    const options = [
+      { path: '/repo', name: 'repo', current: true, exists: true },
+      { path: '/other', name: 'other', current: false, exists: true },
+    ]
+    apiMocks.workspaces.mockResolvedValue({ current: '/repo', options })
+    let failRefresh!: (reason: Error) => void
+    apiMocks.setSessionWorkspace.mockImplementation(async () => {
+      apiMocks.listSessions.mockReturnValueOnce(new Promise<SessionMeta[]>((_resolve, reject) => { failRefresh = reject }))
+      apiMocks.workspaces.mockResolvedValue({ current: '/other', options })
+      return { ...META, cwd: '/other' }
+    })
+    render(<App />)
+    await screen.findByTitle('项目：repo')
+    await screen.findByText('好，我来查。')
+    fireEvent.keyDown(window, { key: '`', ctrlKey: true })
+    expect(screen.getByTestId('terminal-boundary')).toBeInTheDocument()
+    fireEvent.click(screen.getByRole('button', { name: 'repo' }))
+    const dialog = await screen.findByRole('dialog', { name: '选择会话工作区' })
+    fireEvent.click(await within(dialog).findByRole('radio', { name: /other/ }))
+    fireEvent.click(within(dialog).getByRole('button', { name: '挂载到会话' }))
+    await waitFor(() => expect(apiMocks.setSessionWorkspace).toHaveBeenCalledWith('s1', { path: '/other', worktree: false }))
+    await waitFor(() => expect(screen.queryByTestId('terminal-boundary')).toBeNull())
+    expect(terminalLifecycle.opened).toHaveBeenCalledTimes(1)
+    expect(terminalLifecycle.closed).toHaveBeenCalledTimes(1)
+    await act(async () => { failRefresh(new Error('refresh failed')) })
+    fireEvent.click(screen.getByRole('button', { name: '浏览工作区文件' }))
+    await waitFor(() => expect(apiMocks.tree).toHaveBeenCalledWith('.', '/other'))
+    expect(apiMocks.tree).not.toHaveBeenCalledWith('.', '/repo')
+    expect(terminalLifecycle.opened).toHaveBeenCalledTimes(1)
+  })
+})
+
+describe('AuthBoundary + App: re-pair without crossing the previous request lifetime', () => {
+  function start(url: string) {
+    window.history.replaceState({}, '', url)
+    apiMocks.identity.mockResolvedValue({ owner_id: 'owner', device: { id: 'desktop', name: '电脑' } })
+    render(<AuthBoundary><App /></AuthBoundary>)
+  }
+
+  async function expire() {
+    apiMocks.identity.mockRejectedValueOnce(new ApiError(403, '过期', { code: 'ADMIN_TOKEN_INVALID' }))
+    await act(async () => requestAuthCheck())
+    await screen.findByText('登录已失效，请重新配对')
+    expect(screen.queryByLabelText('输入消息')).toBeNull()
+  }
+
+  async function pairAgain() {
+    apiMocks.pairDevice.mockResolvedValue({ status: 'ok' })
+    apiMocks.identity.mockResolvedValue({ owner_id: 'owner', device: { id: 'new', name: '重配设备' } })
+    fireEvent.change(screen.getByLabelText('设备名称'), { target: { value: '重配设备' } })
+    fireEvent.change(screen.getByLabelText('一次性配对码'), { target: { value: 'fixture' } })
+    fireEvent.click(screen.getByText('配对并进入'))
+    await waitFor(() => expect(apiMocks.pairDevice).toHaveBeenCalledTimes(1))
+  }
+
+  it('重配后保留未决记录的核对入口，即使已离开待办列表也绝不补写', async () => {
+    apiMocks.getSession.mockResolvedValue(detailWith([]))
+    apiMocks.approvals.mockResolvedValue([RECORD])
+    apiMocks.decideRecord.mockRejectedValue(new ApiError(0, '断线'))
+    apiMocks.approvalRecords.mockRejectedValueOnce(new ApiError(0, '离线'))
+    start('/?session=s1&permission=ask')
+    fireEvent.click(await screen.findByText('允许'))
+    await screen.findByText('重新核对')
+    await expire()
+    apiMocks.approvals.mockResolvedValue([])
+    apiMocks.approvalRecords.mockImplementation(async id => id ? [{ ...RECORD, status: 'approved' }] : [])
+    await pairAgain()
+    fireEvent.click(await screen.findByRole('button', { name: '审批中心' }))
+    await screen.findByText('当前没有待审批请求。')
+    fireEvent.click(await screen.findByText('重新核对'))
+    expect(await screen.findByText(/回查结果：已批准/)).toBeInTheDocument()
+    expect(apiMocks.approvalRecords).toHaveBeenLastCalledWith('apr_local')
+    expect(apiMocks.decideRecord).toHaveBeenCalledTimes(1)
+    expect(apiMocks.decide).not.toHaveBeenCalled()
+  })
+
+  function submit(text: string) {
+    const input = screen.getByLabelText('输入消息')
+    fireEvent.change(input, { target: { value: text } })
+    fireEvent.keyDown(input, { key: 'Enter' })
+  }
+
+  it('releases pending steer on identity loss, keeps text even after a late receipt, aborts observation only', async () => {
+    let release!: () => void
+    let signal!: AbortSignal
+    let complete!: () => void
+    streamMocks.streamTurn.mockImplementation(async (_id, _text, options) => {
+      signal = options.signal
+      options.onFrame({ type: 'agent/turn-start', data: { turn: 2, permission: 'ask' } })
+      await new Promise<void>(resolve => { release = resolve })
+    })
+    apiMocks.steer.mockImplementation(() => new Promise(resolve => {
+      complete = () => resolve({ id: 'late', pending_next_step: 1 })
+    }))
+    start('/?session=s1')
+    await screen.findByText('好，我来查。')
+    submit('原始任务')
+    await waitFor(() => expect(screen.getByLabelText('输入消息')).toHaveValue(''))
+    submit('追加范围未确认')
+    await waitFor(() => expect(apiMocks.steer).toHaveBeenCalledWith('s1', '追加范围未确认'))
+    expect(screen.getByLabelText('输入消息')).toHaveValue('追加范围未确认')
+    await expire()
+    expect(signal.aborted).toBe(true)
+    await pairAgain()
+    await screen.findByText('好，我来查。')
+    await act(async () => { complete(); release() })
+    expect(screen.getByLabelText('输入消息')).toHaveValue('追加范围未确认')
+    expect(apiMocks.steer).toHaveBeenCalledTimes(1)
+    expect(streamMocks.streamTurn).toHaveBeenCalledTimes(1)
+    expect(apiMocks.cancel).not.toHaveBeenCalled()
+  })
+
+  it.each(['create', 'list'])('ignores a late %s response and does not issue the next write after re-pair', async phase => {
+    const created = { ...META, session_id: 'created', personal: true }
+    let release!: () => void
+    const late = new Promise<void>(resolve => { release = resolve })
+    apiMocks.createSession.mockImplementation(async () => {
+      if (phase === 'create') await late
+      return created
+    })
+    apiMocks.getSession.mockResolvedValue(detailWith([], { meta: created }))
+    apiMocks.listSessions.mockResolvedValueOnce([])
+    if (phase === 'list') apiMocks.listSessions.mockImplementationOnce(async () => { await late; return [created] })
+    apiMocks.listSessions.mockResolvedValue([created])
+    start('/')
+    await screen.findByLabelText('输入消息')
+    submit('跨设备草稿')
+    await waitFor(() => expect(apiMocks.createSession).toHaveBeenCalledTimes(1))
+    if (phase === 'list') await waitFor(() => expect(apiMocks.listSessions).toHaveBeenCalledTimes(2))
+    await expire()
+    const originalUrl = location.href
+    await pairAgain()
+    await waitFor(() => expect(screen.getByLabelText('输入消息')).toHaveValue('跨设备草稿'))
+    await act(async () => { release(); await late })
+    expect(location.href).toBe(originalUrl)
+    expect(screen.getByLabelText('输入消息')).toHaveValue('跨设备草稿')
+    expect(apiMocks.createSession).toHaveBeenCalledTimes(1)
+    expect(streamMocks.streamTurn).not.toHaveBeenCalled()
+  })
+
+  it('does not navigate back or send when home creation finishes after selecting another session', async () => {
+    let finish!: (row: SessionMeta) => void
+    const other = { ...META, session_id: 's2', title: '另一个项目', cwd: '/other' }
+    const created = { ...META, session_id: 'created', cwd: '/repo' }
+    apiMocks.listSessions.mockResolvedValue([other])
+    apiMocks.getSession.mockResolvedValue(detailWith(HISTORY_EVENTS, { meta: other }))
+    apiMocks.createSession.mockReturnValueOnce(new Promise<SessionMeta>(resolve => { finish = resolve }))
+    start('/')
+    await screen.findByText('继续工作')
+    submit('只属于首页的草稿')
+    await waitFor(() => expect(apiMocks.createSession).toHaveBeenCalledTimes(1))
+    const recent = screen.getByText('继续工作').closest('section')!
+    fireEvent.click(within(recent).getByText('另一个项目'))
+    await screen.findByText('帮我看看 README')
+    apiMocks.listSessions.mockResolvedValue([created, other])
+    await act(async () => { finish(created) })
+    expect(new URL(location.href).searchParams.get('session')).toBe('s2')
+    expect(apiMocks.createSession).toHaveBeenCalledTimes(1)
+    expect(streamMocks.streamTurn).not.toHaveBeenCalled()
+    expect(screen.getByLabelText('输入消息')).toHaveValue('')
+  })
+
+  it('uses the newer confirmed session list to finish a single home send', async () => {
+    let finish!: (rows: SessionMeta[]) => void
+    const created = { ...META, session_id: 'created', cwd: '/repo' }
+    apiMocks.listSessions.mockResolvedValueOnce([])
+      .mockReturnValueOnce(new Promise<SessionMeta[]>(resolve => { finish = resolve }))
+      .mockResolvedValue([created])
+    apiMocks.createSession.mockResolvedValue(created)
+    apiMocks.getSession.mockResolvedValue(detailWith([], { meta: created }))
+    streamMocks.streamTurn.mockImplementation(async (_id, _text, options) => {
+      options.onFrame({ type: 'agent/turn-start', data: { turn: 1, permission: 'ask' } })
+    })
+    start('/')
+    await screen.findByLabelText('输入消息')
+    submit('保留这次首发')
+    await waitFor(() => expect(apiMocks.listSessions).toHaveBeenCalledTimes(2))
+    act(() => { window.dispatchEvent(new StorageEvent('storage', { key: 'ua.sessions.rev' })) })
+    await screen.findByTitle('项目：repo')
+    await waitFor(() => expect(streamMocks.streamTurn).toHaveBeenCalledTimes(1))
+    await act(async () => { finish([]) })
+    await waitFor(() => expect(streamMocks.streamTurn).toHaveBeenCalledTimes(1))
+    expect(apiMocks.createSession).toHaveBeenCalledTimes(1)
+    expect(streamMocks.streamTurn.mock.calls[0][0]).toBe('created')
+  })
+
+  it('restores the actual editor under a settings overlay without automatically re-opening the PTY', async () => {
+    apiMocks.file.mockResolvedValue({ kind: 'text', content: 'original', size: 8, lines: 1, mime: 'text/plain', truncated: false })
+    start('/?session=s1&file=main.py&root=%2Fother')
+    await screen.findByText('好，我来查。')
+    fireEvent.change(await screen.findByLabelText('编辑代码'), { target: { value: '未写回文件' } })
+    fireEvent.keyDown(window, { key: '`', ctrlKey: true })
+    expect(terminalLifecycle.opened).toHaveBeenCalledTimes(1)
+    fireEvent.click(screen.getByRole('button', { name: '设置' }))
+    await screen.findByRole('navigation', { name: '设置分组' })
+    await expire()
+    await pairAgain()
+    await screen.findByRole('navigation', { name: '设置分组' })
+    fireEvent.keyDown(document, { key: 'Escape' })
+    expect(await screen.findByLabelText('编辑代码')).toHaveValue('未写回文件')
+    expect(apiMocks.file).toHaveBeenLastCalledWith('main.py', '/other')
+    expect(new URL(location.href).searchParams.get('root')).toBe('/other')
+    expect(terminalLifecycle.opened).toHaveBeenCalledTimes(1)
+    expect(screen.queryByTestId('terminal-boundary')).toBeNull()
+  })
+
+  it.each([false, undefined])('never substitutes the current directory for a missing session root (personal=%s)', async personal => {
+    apiMocks.listSessions.mockResolvedValue([{ ...META, personal, cwd: null }])
+    start('/?session=s1&file=main.py')
+    await screen.findByText('帮我看看 README')
+    expect(screen.getByText(/暂时无法确认会话工作区/)).toBeInTheDocument()
+    expect(apiMocks.file).not.toHaveBeenCalled()
+    expect(apiMocks.tree).not.toHaveBeenCalled()
+    fireEvent.keyDown(window, { key: '`', ctrlKey: true })
+    expect(terminalLifecycle.opened).not.toHaveBeenCalled()
+  })
+
+  it('keeps the pending session when browsing before the first list arrives and ignores an older refresh', async () => {
+    let finish!: (rows: SessionMeta[]) => void
+    apiMocks.listSessions.mockReturnValueOnce(new Promise<SessionMeta[]>(resolve => { finish = resolve }))
+    apiMocks.listSessions.mockResolvedValue([{ ...META, cwd: '/other' }])
+    start('/?session=s1&file=main.py')
+    await screen.findByText('正在确认会话工作区…')
+    fireEvent.click(screen.getByRole('button', { name: '浏览工作区文件' }))
+    fireEvent.keyDown(window, { key: '`', ctrlKey: true })
+    expect(screen.getByText('正在确认会话工作区…')).toBeInTheDocument()
+    expect(terminalLifecycle.opened).not.toHaveBeenCalled()
+    expect(apiMocks.tree).not.toHaveBeenCalled()
+    expect(apiMocks.file).not.toHaveBeenCalled()
+    act(() => { window.dispatchEvent(new StorageEvent('storage', { key: 'ua.sessions.rev' })) })
+    await waitFor(() => expect(apiMocks.tree).toHaveBeenCalledWith('.', '/other'))
+    await act(async () => { finish([{ ...META, cwd: '/old' }]) })
+    expect(apiMocks.tree.mock.calls.every(([, root]) => root === '/other')).toBe(true)
+    expect(terminalLifecycle.opened).not.toHaveBeenCalled()
+  })
+
+  it('ignores a workspace switch receipt from a previous login while restoring a file', async () => {
+    let finish!: () => void
+    apiMocks.switchWorkspace.mockImplementation(() => new Promise<void>(resolve => { finish = resolve }))
+    apiMocks.workspaces.mockResolvedValue({ current: '/repo', options: [
+      { name: 'repo', path: '/repo', exists: true, current: true },
+      { name: 'other', path: '/other', exists: true, current: false },
+    ] })
+    apiMocks.listSessions.mockResolvedValue([{ ...META, cwd: '/repo' }])
+    apiMocks.file.mockResolvedValue({ kind: 'text', content: 'preserved', size: 9, lines: 1, mime: 'text/plain', truncated: false })
+    start('/?session=s1&file=main.py')
+    await screen.findByLabelText('编辑代码')
+    fireEvent.click(screen.getByRole('button', { name: '设置' }))
+    const groups = await screen.findByRole('navigation', { name: '设置分组' })
+    fireEvent.click(within(groups).getByText('文件与权限'))
+    fireEvent.click(await screen.findByRole('button', { name: '切换' }))
+    expect(apiMocks.switchWorkspace).toHaveBeenCalledWith('/other')
+    await expire()
+    await pairAgain()
+    await screen.findByRole('navigation', { name: '设置分组' })
+    fireEvent.keyDown(document, { key: 'Escape' })
+    expect(await screen.findByLabelText('编辑代码')).toHaveValue('preserved')
+    const expected = location.href
+    const queries = apiMocks.workspaces.mock.calls.length
+    await act(async () => { finish() })
+    expect(location.href).toBe(expected)
+    expect(apiMocks.workspaces).toHaveBeenCalledTimes(queries)
+    expect(new URL(location.href).searchParams.get('file')).toBe('main.py')
+  })
+
+  it('waits for the actual session root before fetching a file under a restored overlay', async () => {
+    const meta = { ...META, cwd: '/other' }
+    apiMocks.listSessions.mockResolvedValue([meta])
+    apiMocks.file.mockResolvedValue({ kind: 'text', content: 'original', size: 8, lines: 1, mime: 'text/plain', truncated: false })
+    start('/?session=s1&file=main.py')
+    fireEvent.change(await screen.findByLabelText('编辑代码'), { target: { value: '未写回文件' } })
+    fireEvent.click(screen.getByRole('button', { name: '设置' }))
+    await screen.findByRole('navigation', { name: '设置分组' })
+    await expire()
+    let release!: (rows: SessionMeta[]) => void
+    const pending = new Promise<SessionMeta[]>(resolve => { release = resolve })
+    apiMocks.listSessions.mockReturnValue(pending)
+    apiMocks.file.mockClear()
+    await pairAgain()
+    await screen.findByRole('navigation', { name: '设置分组' })
+    fireEvent.keyDown(document, { key: 'Escape' })
+    expect(await screen.findByText('正在确认会话工作区…')).toBeInTheDocument()
+    expect(apiMocks.file).not.toHaveBeenCalled()
+    await act(async () => { release([meta]) })
+    expect(await screen.findByLabelText('编辑代码')).toHaveValue('未写回文件')
+    expect(apiMocks.file).toHaveBeenCalledWith('main.py', '/other')
+    expect(apiMocks.file.mock.calls.every(([, root]) => root === '/other')).toBe(true)
+    expect(terminalLifecycle.opened).not.toHaveBeenCalled()
+  })
+
+  it('keeps later edits for the same session when a pre-expiry deletion returns', async () => {
+    vi.stubGlobal('confirm', vi.fn(() => true))
+    let finish!: () => void
+    apiMocks.deleteSession.mockImplementation(() => new Promise<void>(resolve => { finish = resolve }))
+    start('/?session=s1')
+    await screen.findByText('帮我看看 README')
+    fireEvent.change(screen.getByLabelText('输入消息'), { target: { value: '之前的草稿' } })
+    fireEvent.click(screen.getByRole('button', { name: '删除 前端联调' }))
+    await waitFor(() => expect(apiMocks.deleteSession).toHaveBeenCalledWith('s1'))
+    await expire()
+    await pairAgain()
+    await screen.findByText('帮我看看 README')
+    fireEvent.change(screen.getByLabelText('输入消息'), { target: { value: '重配后继续编辑' } })
+    await act(async () => { finish() })
+    expect(screen.getByLabelText('输入消息')).toHaveValue('重配后继续编辑')
+    expect(apiMocks.deleteSession).toHaveBeenCalledTimes(1)
+  })
+
+  it('does not let a late deletion from an expired page clear a new session and file URL', async () => {
+    vi.stubGlobal('confirm', vi.fn(() => true))
+    let release!: () => void
+    apiMocks.deleteSession.mockImplementation(() => new Promise<void>(resolve => { release = resolve }))
+    const next = { ...META, session_id: 's2', cwd: '/other', title: '另一个项目' }
+    start('/?session=s1')
+    await screen.findByText('帮我看看 README')
+    fireEvent.click(screen.getByRole('button', { name: '删除 前端联调' }))
+    await waitFor(() => expect(apiMocks.deleteSession).toHaveBeenCalledWith('s1'))
+    await expire()
+    apiMocks.listSessions.mockResolvedValue([next])
+    apiMocks.getSession.mockResolvedValue(detailWith(HISTORY_EVENTS, { meta: next }))
+    apiMocks.file.mockResolvedValue({ kind: 'text', content: 'second', size: 6, lines: 1, mime: 'text/plain', truncated: false })
+    window.history.replaceState({}, '', '/?session=s2&file=main.py&root=%2Fother')
+    await pairAgain()
+    expect(await screen.findByLabelText('编辑代码')).toHaveValue('second')
+    const expected = location.href
+    await act(async () => { release() })
+    expect(location.href).toBe(expected)
+    expect(new URL(location.href).searchParams.get('session')).toBe('s2')
+    expect(screen.getByLabelText('编辑代码')).toHaveValue('second')
+  })
+
+  it('旧审批提交未返回时即使重配也不能手动重发；结束后必须重新核对', async () => {
+    apiMocks.getSession.mockResolvedValue(detailWith([]))
+    apiMocks.approvals.mockResolvedValue([{ ...APPROVAL, id: 'historical', must_confirm: true }])
+    let reject!: (error: Error) => void
+    apiMocks.decide.mockReturnValueOnce(new Promise((_, fail) => { reject = fail }))
+    start('/?session=s1&permission=ask')
+    fireEvent.click(await screen.findByText('允许'))
+    await waitFor(() => expect(apiMocks.decide).toHaveBeenCalledTimes(1))
+    await expire()
+    await pairAgain()
+    const retry = await screen.findByText('重新核对')
+    expect(screen.getByText('拒绝')).toBeDisabled()
+    fireEvent.click(retry)
+    fireEvent.click(screen.getByText('拒绝'))
+    expect(apiMocks.decide).toHaveBeenCalledTimes(1)
+    await act(async () => reject(new ApiError(0, '断线')))
+    expect(screen.getByText('拒绝')).toBeDisabled()
+    fireEvent.click(retry)
+    await waitFor(() => expect(screen.getByText('拒绝')).toBeEnabled())
+    expect(apiMocks.decide).toHaveBeenCalledTimes(1)
+  })
+
+  it('rechecks a pending approval instead of automatically submitting it twice across re-pair', async () => {
+    apiMocks.getSession.mockResolvedValue(detailWith([]))
+    apiMocks.approvals.mockResolvedValue([{ ...APPROVAL, must_confirm: false, rememberable: true, rememberable_known: true }])
+    apiMocks.decide.mockRejectedValue(new ApiError(403, '失效', { code: 'ADMIN_TOKEN_INVALID' }))
+    start('/?session=s1&permission=allow')
+    await waitFor(() => expect(apiMocks.decide).toHaveBeenCalledTimes(1))
+    await expire()
+    apiMocks.approvals.mockClear()
+    await pairAgain()
+    await waitFor(() => expect(apiMocks.approvals).toHaveBeenCalledWith('s1'))
+    expect(await screen.findByRole('dialog')).toBeInTheDocument()
+    expect(apiMocks.decide).toHaveBeenCalledTimes(1)
   })
 })

@@ -303,6 +303,7 @@ class ReminderStore:
         if schedule.timing.type is ScheduleType.ONE_SHOT:
             updated = self._scheduler.advance_schedule(
                 reminder_id,
+                expected=schedule,
                 next_fire_at=None,
                 complete=True,
                 fired_count=1,
@@ -318,6 +319,7 @@ class ReminderStore:
             next_due += timedelta(seconds=interval)
         updated = self._scheduler.advance_schedule(
             reminder_id,
+            expected=schedule,
             next_fire_at=next_due,
             complete=False,
             fired_count=1,

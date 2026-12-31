@@ -32,7 +32,7 @@ from pydantic import Field, TypeAdapter, ValidationError, field_validator, model
 
 from universal_agent.kernel.clock import parse_iso_utc, resolve_timezone, to_utc
 from universal_agent.model.types import StrictModel
-from universal_agent.scheduler.cron import CronError, next_cron_after, parse_cron
+from universal_agent.scheduler.cron import CronError, next_cron_after, parse_cron, recent_cron_times
 
 # 事件名与 notice 载荷刻意**不 import `agent`**：事件名是跨域字符串契约，
 # 不让调度契约绑定运行时的事件常量。提醒的载荷就是"一句话 + 来源"，自己定义一个同样形状的模型即可；
@@ -297,6 +297,9 @@ class ScheduleDefinition(StrictModel):
     version: int = Field(default=1, ge=1)
     fire_count: int = Field(default=0, ge=0)
     last_fired_at: datetime | None = None
+    # 游标与最后一个实例标识同文件提交。历史裁剪后不得拿更早的记录冒充它。
+    last_trigger_id: str | None = None
+    last_skipped_at: datetime | None = None
     created_at: datetime
     updated_at: datetime
     correlation_id: str | None = None
@@ -310,6 +313,7 @@ class ScheduleDefinition(StrictModel):
     @field_validator(
         "next_fire_at",
         "last_fired_at",
+        "last_skipped_at",
         "created_at",
         "updated_at",
         mode="after",
@@ -317,6 +321,18 @@ class ScheduleDefinition(StrictModel):
     @classmethod
     def _aware_datetimes(cls, value: datetime | None) -> datetime | None:
         return _utc_field(value)
+
+    @property
+    def execution_bound(self) -> bool:
+        root = self.payload.get("execution_root")
+        return isinstance(root, str) and bool(root.strip())
+
+    @property
+    def prompt_limit(self) -> int | None:
+        value = self.payload.get("max_runs")
+        if self.kind is ScheduleKind.SCHEDULE and type(value) is int and value > 0:
+            return value
+        return None
 
 
 # ------------------------------------------------------------------ 旧提醒兼容纯投影
@@ -503,6 +519,12 @@ class TriggerRecord(StrictModel):
     correlation_id: str | None = None
     # COALESCE 时表示合并了多少个到期实例（其余策略按单实例记 0/1）。
     missed_count: int = Field(default=0, ge=0)
+    missed_count_lower_bound: bool = False
+    # 旧版 PENDING 可能已经投递。只有显式执行先认领协议的新提示才可派发。
+    delivery_guarded: bool = False
+    claimed_at: datetime | None = None
+    # 新建会话的实际主键不能由提示词预填，也不能挪进计划 payload 改写历史。
+    delivery_session_id: str | None = Field(default=None, min_length=1)
     processed_at: datetime | None = None
     updated_at: datetime | None = None
     detail: str | None = None
@@ -510,6 +532,7 @@ class TriggerRecord(StrictModel):
     @field_validator(
         "scheduled_for",
         "fired_at",
+        "claimed_at",
         "processed_at",
         "updated_at",
         mode="after",
@@ -520,6 +543,12 @@ class TriggerRecord(StrictModel):
 
     @model_validator(mode="after")
     def _validate_origin_shape(self) -> Self:
+        if self.delivery_guarded and not self.is_prompt:
+            raise ValueError("only scheduled prompts support delivery claims")
+        if self.claimed_at is not None and not self.delivery_guarded:
+            raise ValueError("delivery claim without protocol marker")
+        if self.delivery_session_id is not None and self.claimed_at is None:
+            raise ValueError("delivery target without claim")
         event_fields = (
             self.event_id,
             self.event_type,
@@ -552,11 +581,24 @@ class TriggerRecord(StrictModel):
                 raise ValueError("event trigger must not carry schedule fields")
         return self
 
+    @property
+    def is_prompt(self) -> bool:
+        return self.origin is TriggerOrigin.SCHEDULE and self.schedule_kind is ScheduleKind.SCHEDULE
+
+    @property
+    def delivery_uncertain(self) -> bool:
+        return (
+            self.is_prompt
+            and self.status is TriggerStatus.PENDING
+            and (not self.delivery_guarded or self.claimed_at is not None)
+        )
+
 
 def is_stale_schedule_trigger(schedule: ScheduleDefinition | None, trigger: TriggerRecord) -> bool:
     """时间调度来源的待处理触发是否已过期（定义缺失/版本变化/已取消或暂停）。"""
     return (
         schedule is None
+        or schedule.kind is not trigger.schedule_kind
         or schedule.version != trigger.schedule_version
         or schedule.status in (ScheduleStatus.CANCELLED, ScheduleStatus.PAUSED)
     )
@@ -581,6 +623,7 @@ def build_trigger_record(
         schedule_id=schedule.id,
         schedule_version=schedule.version,
         schedule_kind=schedule.kind,
+        delivery_guarded=schedule.kind is ScheduleKind.SCHEDULE,
         trigger_reason=reason,
         scheduled_for=scheduled,
         fired_at=fired,
@@ -590,6 +633,8 @@ def build_trigger_record(
         payload=copy.deepcopy(schedule.payload),
         correlation_id=schedule.correlation_id,
         missed_count=missed_count,
+        missed_count_lower_bound=schedule.timing.type is ScheduleType.CRON
+        and missed_count > _CRON_DUE_LIMIT,
     )
 
 
@@ -771,26 +816,16 @@ def _due_window(
     if timing.type is ScheduleType.CRON:
         assert timing.cron is not None
         spec = parse_cron(timing.cron)
-        # 有界枚举：长停机 + 高频 cron（如每分钟）不应在 tick 里展开百万条积压。
-        # 超过上限时按上限计数（触发侧本来也会按 missed_policy 合并/截断）。
-        times: list[datetime] = []
-        cursor = current
-        inclusive = True
-        while len(times) < _CRON_DUE_LIMIT:
-            nxt = next_cron_after(spec, tz_name, cursor, inclusive=inclusive)
-            if nxt > now:
-                break
-            times.append(nxt)
-            cursor = nxt
-            inclusive = False
+        # 多取一项标明计数下界；倒序求最近窗口，不能把最早 1000 项当成最近项。
+        times = recent_cron_times(spec, tz_name, current, now, limit=_CRON_DUE_LIMIT + 1)
         if not times:
             return 0, current, None
         due_count = len(times)
 
         def nth_cron(i: int) -> datetime:
-            return times[-1 - i]
+            return times[i]
 
-        return due_count, times[-1], nth_cron
+        return due_count, times[0], nth_cron
 
     hour = timing.hour
     minute = timing.minute

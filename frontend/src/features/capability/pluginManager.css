@@ -1,0 +1,23 @@
+.plugins { grid-column: 1 / -1; min-width: 0; }
+.plugins__badge { font-size: 11px; color: var(--moss-ink); padding: 5px 9px; border-radius: 20px; background: var(--moss-soft); }
+.plugins__install { display: flex; gap: 10px; align-items: flex-end; margin: 18px 0; }
+.plugins__path { display: flex; flex: 1; min-width: 0; flex-direction: column; gap: 7px; font-size: 12px; color: var(--ink-2); }
+.plugins__path input { width: 100%; min-width: 0; padding: 10px 12px; border: 1px solid var(--rule); border-radius: 9px; background: var(--paper); color: var(--ink); font: inherit; }
+.plugins__preview { padding: 16px; margin: 12px 0; border: 1px solid var(--rule); border-radius: 12px; background: var(--paper); }
+.plugins__preview p, .plugins__card p { font-size: 12px; line-height: 1.75; color: var(--ink-2); margin: 8px 0; }
+.plugins__preview .plugins__warning { color: var(--ink); }
+.plugins__trust { display: flex; align-items: flex-start; gap: 8px; font-size: 12px; line-height: 1.7; margin: 14px 0; }
+.plugins__trust input { margin-top: 4px; accent-color: var(--moss); }
+.plugins__listhead, .plugins__panelhead { display: flex; gap: 10px; align-items: center; justify-content: space-between; margin: 18px 0 12px; }
+.plugins__cards { display: grid; grid-template-columns: repeat(auto-fit, minmax(min(100%, 300px), 1fr)); gap: 12px; }
+.plugins__card { min-width: 0; border: 1px solid var(--rule); border-radius: 12px; padding: 16px; }
+.plugins__identity { display: flex; justify-content: space-between; flex-wrap: wrap; gap: 10px; font-size: 14px; }
+.plugins__data { overflow-wrap: anywhere; line-height: 1.7; }
+.plugins__actions { display: flex; flex-wrap: wrap; gap: 8px; margin-top: 14px; }
+.plugins .plugins__danger { color: var(--danger, #b34d46); }
+.plugins__error { padding: 10px 12px; border-radius: 8px; background: color-mix(in srgb, #b34d46 8%, var(--surface)); color: var(--danger, #b34d46); font-size: 12px; overflow-wrap: anywhere; }
+.plugins__message { color: var(--moss-ink); padding: 10px 0; font-size: 12px; }
+.plugins__empty { padding: 24px 8px; text-align: center; color: var(--ink-3); font-size: 12px; border: 1px dashed var(--rule); border-radius: 10px; }
+.plugins__panel { margin-top: 20px; border-top: 1px solid var(--rule); }
+.plugins__frame { display: block; width: 100%; min-height: 900px; border: 1px solid var(--rule); border-radius: 12px; background: var(--surface); }
+@media (max-width: 600px) { .plugins__install { flex-direction: column; align-items: stretch; } .plugins__badge { display: none; } .plugins__frame { min-height: 1150px; } }

@@ -259,6 +259,7 @@ def start_server(
         log_config=None,
         log_level=log_level,
         access_log=False,
+        proxy_headers=False,
         lifespan="on",
     )
     server = uvicorn.Server(config)
@@ -619,6 +620,13 @@ def _run_backend_locked(
     try:
         sock = bind_local(host, hint)
     except OSError as exc:
+        if port:
+            # 显式端口通常由反向代理/健康检查固定引用。偷偷换成随机端口会让
+            # 部署看似成功，代理却仍指向旧服务；仅 port=0 的桌面自动发现可回退。
+            msg = f"拒绝启动：指定端口 {host}:{port} 不可用（{exc}）；未切换端口"
+            _log.error(msg)
+            print(msg, file=sys.stderr, flush=True)
+            return 1
         _log.warning("端口 %s 不可用（%s），改由内核分配", hint, exc)
         sock = bind_local(host, 0)
     actual = sock.getsockname()[1]
@@ -654,6 +662,7 @@ def _run_backend_locked(
             log_config=None,
             log_level=log_level,
             access_log=False,
+            proxy_headers=False,
             lifespan="on",
             # 有 SSE 长连接时优雅退出不能被无限挂住；5s 足够让常规请求收尾。
             timeout_graceful_shutdown=5,

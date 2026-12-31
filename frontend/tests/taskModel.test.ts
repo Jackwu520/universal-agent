@@ -6,7 +6,9 @@ import {
   confirmConflictMessage,
   deriveTaskStatus,
   isTaskCandidate,
+  matchesFilter,
   sortTasks,
+  taskBucket,
   taskTitle,
 } from '../src/features/tasks/taskModel'
 
@@ -47,6 +49,52 @@ const idle: SessionStatus = {
   pending_next_step: 0,
 }
 const running: SessionStatus = { ...idle, status: 'running' }
+
+describe('正式任务按业务和步骤证据展示，不借用会话相位', () => {
+  it.each([
+    ['active', 'running', 'running'], ['pending', 'idle', 'queued'],
+    ['active', 'wait_approval', 'waiting_approval'], ['active', 'wait_input', 'waiting_input'],
+    ['active', 'wait_child', 'waiting_child'], ['active', 'wait_verify', 'unverified'],
+    ['active', 'blocked', 'blocked'], ['paused', 'running', 'paused'],
+    ['active', 'unknown', 'unknown'], ['cancelled', 'running', 'cancelled'],
+    ['completed', 'running', 'unverified'], ['archived', 'wait_approval', 'archived'],
+  ])('%s + %s → %s', (taskStatus, runState, expected) => {
+    const view = buildTaskView(meta('s'), null, proj({ status: 'complete', completion_verified: true }), [], running, [], {
+      source: 'unified', taskStatus, runState, notifyState: 'failed',
+    })
+    expect(view.status).toBe(expected)
+    expect(view.canCancelTurn).toBe(false)
+    expect(view.canConfirm).toBe(false)
+  })
+
+  it('失败、中断和普通阻塞分开；同任务独立节点仍可待批', () => {
+    const view = (patch: Partial<TaskProjection>) => buildTaskView(meta('s'), null,
+      proj({ status: 'blocked', ...patch }), [], null, [], {
+        source: 'unified', taskStatus: 'blocked', pendingApprovals: 1, running: true,
+      })
+    const failed = view({ blocker: '步骤 A' })
+    expect(taskBucket(failed)).toBe('attention')
+    expect(matchesFilter(failed, 'failed')).toBe(true)
+    expect(matchesFilter(failed, 'running')).toBe(true)
+    expect(matchesFilter(failed, 'waiting_approval')).toBe(true)
+    expect(matchesFilter(failed, 'interrupted')).toBe(false)
+    expect(view({ blocker: '步骤 B', status: 'needs_repair' }).status).toBe('interrupted')
+    expect(view({}).status).toBe('blocked')
+    expect(view({ blocker: '其他目标', goal_id: 'g' }).status).toBe('blocked')
+  })
+
+  it('终态不因同会话运行、待批或通知失败而进入待处理；模型声明不能变成核验通过', () => {
+    const view = (source: string) => buildTaskView(meta('s'), null, proj({ verification_source: source }), [], running, [], {
+      source: 'unified', taskStatus: 'completed', verificationState: 'verified', notifyState: 'failed',
+      pendingApprovals: 5, running: true,
+    })
+    expect(view('model').status).toBe('unverified')
+    expect(view('user').status).toBe('verified')
+    expect(view('user').pendingApprovals).toBe(0)
+    expect(taskBucket(view('user'))).toBe('done')
+    expect(matchesFilter(view('user'), 'running')).toBe(false)
+  })
+})
 
 describe('deriveTaskStatus：后端相位 → 界面状态', () => {
   it('无目标且未运行 → no_goal', () => {

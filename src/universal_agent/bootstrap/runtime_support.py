@@ -8,7 +8,8 @@ import asyncio
 import contextlib
 import json
 import logging
-from collections.abc import Awaitable, Callable, Mapping, Sequence
+import os
+from collections.abc import Awaitable, Callable, Iterator, Mapping, Sequence
 from dataclasses import dataclass, replace
 from pathlib import Path
 from typing import TYPE_CHECKING, Any
@@ -73,10 +74,12 @@ from universal_agent.security.permission import (
     Approver,
     DangerLevel,
     Decision,
+    DecisionKind,
     PermissionGrant,
     PermissionMode,
     Policy,
     narrow_permission,
+    task_operation_block_reason,
 )
 from universal_agent.security.policy import UnifiedAuthorizationPolicy, to_decision
 from universal_agent.session.log import SessionLog
@@ -122,6 +125,8 @@ if TYPE_CHECKING:
     from universal_agent.model.registry import LlmRegistry, ModelSelection
     from universal_agent.orchestration import OrchestrationStore
     from universal_agent.proactive.service import ProactiveEngine
+    from universal_agent.scheduler.contracts import TriggerRecord
+    from universal_agent.scheduler.engine import UnifiedScheduler
     from universal_agent.scheduler.reminders import ReminderScheduler
     from universal_agent.security.env_store import EnvVarStore
     from universal_agent.security.permission import (
@@ -146,6 +151,10 @@ _LOGGER = logging.getLogger(__name__)
 
 
 _SHELL_FAMILY = ("shell", "shell_output", "shell_kill")
+
+# Windows 本机保留逐次确认写入；Linux 的隔离任务副本和人工写回未接通，禁止直写。
+_SCHEDULED_LOCAL_WRITES = os.name == "nt"
+_SCHEDULED_FILE_TOOLS = frozenset({"write_file", "edit_file"})
 
 
 # 心跳检查回合的两个控制面工具：由 HeartbeatService 自行按最新任务状态校验并返回
@@ -177,6 +186,37 @@ class _PrecheckAuthorizationPolicy(UnifiedAuthorizationPolicy):
     的唯一实现（同一个只读 `peek_decide` 参数拼装与 `to_decision` 转换），不再
     重复一份参数拼装/决策转换逻辑。
     """
+
+    def __init__(
+        self,
+        service: Any,
+        *,
+        session_id: str,
+        base: Policy,
+        task_id: str | None,
+        subject: str,
+        operation_guard: Callable[[str, Mapping[str, Any], DangerLevel], str | None],
+    ) -> None:
+        super().__init__(
+            service, session_id=session_id, base=base, task_id=task_id, subject=subject
+        )
+        self._operation_guard = operation_guard
+
+    def operation_block_reason(
+        self, tool: str, arguments: Mapping[str, Any], danger: DangerLevel
+    ) -> str | None:
+        return self._operation_guard(tool, arguments, danger)
+
+    def peek(self, tool: str, arguments: dict[str, Any], danger: DangerLevel) -> Decision:
+        reason = self.operation_block_reason(tool, arguments, danger)
+        if reason is not None:
+            return Decision(
+                kind=DecisionKind.DENY,
+                reason=reason,
+                rule="task-operation-scope",
+                task_id=self._task_id,
+            )
+        return super().peek(tool, arguments, danger)
 
     async def check_async(
         self, tool: str, arguments: dict[str, Any], danger: DangerLevel
@@ -380,8 +420,7 @@ class _RelayApprover:
     原样交给 broker 的话，前端在父会话看不到任何弹窗——子代理会一直等到 300s 超时被拒，
     而用户只看到"任务卡住了"。
 
-    改写 session_id 之后，用户看到的是"父对话要求批准一个写操作"，这正是他需要的上下文。
-    `tool_call_id` 不改：它是全局唯一的随机串，broker 靠它定位等待中的 future。
+    保留真实发起会话；父会话只是代收。工具号可能重用，决定与等待均按审批记录 id。
     """
 
     def __init__(self, inner: Approver, parent_session: str) -> None:
@@ -389,7 +428,15 @@ class _RelayApprover:
         self._parent = parent_session
 
     async def approve(self, request: ApprovalRequest) -> ApprovalOutcome:
-        return await self._inner.approve(request.model_copy(update={"session_id": self._parent}))
+        return await self._inner.approve(
+            request.model_copy(
+                update={
+                    "session_id": self._parent,
+                    "source_session_id": request.source_session_id or request.session_id,
+                    "source_member": "内置子代理（父会话代收）",
+                }
+            )
+        )
 
 
 async def _run_child(agent: Agent) -> TurnResult | None:
@@ -608,6 +655,7 @@ class RuntimeSupport:
     # 常驻 Agent 时由它注入，在目标会话锁内复用常驻 log/agent；无钩子时走 Runtime 的
     # `session_locks + resume_session + agent(log).run_turn()` 回退。
     session_sender: Callable[[str, str, str], Awaitable[dict[str, Any]]] | None
+    scheduled_sender: Callable[[str, str, str, TriggerRecord], Awaitable[dict[str, Any]]] | None
     # 结构化提问（P1-B）：进程内待答问题表；`question_host` 只有交互宿主（API lifespan）
     # 置 True，CLI/测试默认 False → `ask_user` 立即 fail-closed（no_host），不白等。
     questions: QuestionBroker
@@ -672,6 +720,16 @@ class RuntimeSupport:
         """向同工作区另一会话发送一条用户消息并运行一轮；实现在 `Runtime`。"""
         raise NotImplementedError
 
+    async def schedule_root(self, source: str, target: str) -> str | None:
+        raise NotImplementedError
+
+    @property
+    def scheduler(self) -> UnifiedScheduler | None:
+        raise NotImplementedError
+
+    def scheduled_current(self, log: SessionLog, trigger: TriggerRecord) -> bool:
+        raise NotImplementedError
+
     async def _session_meta_exact(self, session_id: str) -> SessionMeta | None:
         """按会话 id 精确匹配 meta；实现在 `Runtime._session_meta_exact`。"""
         raise NotImplementedError
@@ -714,6 +772,7 @@ class RuntimeSupport:
         max_chars_override: int | None = None,
         is_subagent: bool = False,
         orchestration_dispatch: Mapping[str, object] | None = None,
+        scheduled: TriggerRecord | None = None,
     ) -> Agent:
         raise NotImplementedError
 
@@ -1055,6 +1114,16 @@ class RuntimeSupport:
             return _refuse("server.enabled=false，不能启用")
 
         async with record.lock:
+            # A local plugin may have been uninstalled while an enable waited for
+            # this lock. Never resurrect an orphan client or bypass a changed gate.
+            if enabled and (
+                self._mcp_records.get(record.name) is not record
+                or self._runtime_closed
+                or not self.external_tools_enabled
+                or record.spec is None
+                or not record.spec.enabled
+            ):
+                return _refuse("插件已卸载、配置禁用或外部工具总开关关闭")
             group = self.worlds.get(record.world_name)
             if not enabled:
                 # 1) 先停止准入（handler 里的门 + 注册表）；2) 有界排空；3) 最后收进程。
@@ -1199,6 +1268,7 @@ class RuntimeSupport:
         max_chars_override: int | None = None,
         is_subagent: bool = False,
         orchestration_dispatch: Mapping[str, object] | None = None,
+        scheduled: TriggerRecord | None = None,
     ) -> tuple[ToolExecutor, dict[str, object], AgentConfig]:
         """造**这一轮**要用的三样东西：执行器、服务袋、Agent 配置。
 
@@ -1255,7 +1325,26 @@ class RuntimeSupport:
         # 显式窄范围授权（`PermissionGrant`）是唯一可以比 Settings 更宽的路径，
         # 且必须作用在收窄后的档位之上、只对白名单内的全部工具生效（READONLY/DENY
         # 仍是不可突破的上限）。
-        if permission_grant is not None:
+        if scheduled is not None:
+            if not self.scheduled_current(log, scheduled):
+                raise ConfigError("定时任务的执行绑定已失效")
+            # 不提供转发、委派、外部工具、后台进程管理或自行建立下一份授权的通道。
+            registry = registry.subset(
+                (
+                    "list_dir",
+                    "glob",
+                    "grep",
+                    "read_file",
+                    "write_file",
+                    "edit_file",
+                    "shell",
+                    "exec_argv",
+                )
+            )
+            allow_subagents = False
+            background = True
+            mode = narrow_permission(mode, PermissionMode.ASK)
+        elif permission_grant is not None:
             mode = permission_grant.resolve(mode, available_tools=tuple(registry.names))
 
         # 心跳检查回合的工具执行前有效性守卫：任务在检查期间被用户暂停/取消/改配置/
@@ -1265,6 +1354,18 @@ class RuntimeSupport:
         heartbeat = self.heartbeat
 
         def _validity_guard(ctx: ToolContext, tool_name: str) -> str | None:
+            if (
+                scheduled is not None
+                and tool_name in _SCHEDULED_FILE_TOOLS
+                and not _SCHEDULED_LOCAL_WRITES
+            ):
+                return "定时写入需要隔离任务副本及人工写回，当前环境不可用"
+            if scheduled is not None and (
+                not self.scheduled_current(log, scheduled)
+                or ctx.session_id != scheduled.delivery_session_id
+                or narrow_permission(self.settings.permission, mode) != mode
+            ):
+                return "定时任务已暂停、失权或执行绑定已变化；请核实该次记录"
             # 删除路径完全对齐：子代理没有审批通道，delete_path 一律确定性拒绝。
             # 依据是子会话的既有事实 log.meta.parent_session（委派时由 new_session 写入），
             # 不新造权限桶 / worktree 抽象，也不改 tool/executor.py 的审批判定逻辑。
@@ -1308,10 +1409,10 @@ class RuntimeSupport:
                     "（可用工具：write_file / edit_file / propose_patch / task_batch_report；"
                     f"{tool_name} 属于写/执行类工具，已被拒绝）"
                 )
-            if heartbeat is None or tool_name in _HEARTBEAT_CONTROL_TOOLS:
+            if (heartbeat is None and scheduled is None) or tool_name in _HEARTBEAT_CONTROL_TOOLS:
                 return None
-            active = heartbeat.active_check()
-            if active is not None:
+            active = heartbeat.active_check() if heartbeat is not None else None
+            if heartbeat is not None and active is not None:
                 reason = heartbeat.tool_execution_block_reason(active)
                 if reason is not None:
                     return f"heartbeat check is no longer valid ({reason}); tool execution blocked"
@@ -1328,6 +1429,49 @@ class RuntimeSupport:
             if auth_reason is not None:
                 return f"{auth_reason}; tool execution blocked"
             return None
+
+        # 装配时绑定正式任务身份；最终准入再读同一持久投影，不能让换绑后的旧执行器
+        # 跟随新任务取得更宽权限。子任务沿 links.parent_id 逐级取交集，不另存权限事实。
+        scope_task = self.unified_tasks.dispatch_for_session(str(log.session_id))
+        scope_id = scope_task.id if scope_task is not None else None
+
+        def _task_operation_guard(
+            tool: str, arguments: Mapping[str, Any], danger: DangerLevel
+        ) -> str | None:
+            try:
+                bound = self.unified_tasks.dispatch_for_session(str(log.session_id))
+                if (bound.id if bound is not None else None) != scope_id:
+                    return "task operation binding changed; rebind required"
+                if scope_id is None:
+                    return None
+                definition = registry.get(tool)
+                for scoped in self.unified_tasks.operation_scope(scope_id):
+                    reason = task_operation_block_reason(
+                        scoped.operation_mode,
+                        tool,
+                        danger,
+                        # source是领域标签，不是内置/外部标记；复用统一外部判据。
+                        builtin=definition is not None
+                        and not self._is_external_definition(definition),
+                    )
+                    if reason is not None:
+                        return reason
+                    if danger is not DangerLevel.READ:
+                        root = self.execution.workspace.root
+                        if (
+                            not scoped.links.workspace
+                            or Path(scoped.links.workspace).resolve() != root
+                        ):
+                            return "task operation workspace is missing or changed"
+                        # 复用 Workspace 的真实路径/符号链接边界；不猜测无 path 的 ID 写回目标。
+                        for key in definition.target_args if definition is not None else ():
+                            path = arguments.get(key)
+                            if not isinstance(path, str) or not path:
+                                return "task edit target is missing"
+                            self.execution.workspace.resolve(path)
+                return None
+            except Exception as exc:
+                return f"task operation scope check failed: {type(exc).__name__}"
 
         base_policy = Policy(mode=mode)
         current_task = self.unified_tasks.current_for_session(str(log.session_id))
@@ -1361,6 +1505,7 @@ class RuntimeSupport:
             base=base_policy,
             task_id=current_task.id if current_task is not None else None,
             subject=subject or default_subject,
+            operation_guard=_task_operation_guard,
         )
 
         # R06：额度消费绑定当前会话/任务/主体，只在执行器 handler 前调用。
@@ -1375,9 +1520,16 @@ class RuntimeSupport:
             # 消费额度前执行）——路径越界/不在 owns 内 → DENY 且不扣额度。`owns is None`
             # （主会话 / 普通 task 委派 / 只读批次）时原样透传 pre_check，行为与现状一致。
             batch_owns = self._batch_owns.get(str(log.session_id))
-            effective_pre_check = pre_check
+
+            # 审批等待、授权锁等待与恢复重绑后都重读任务上限；失败不询问、不扣额度。
+            def _pre_with_task_scope() -> str | None:
+                return (pre_check() if pre_check is not None else None) or _task_operation_guard(
+                    tool, arguments, danger
+                )
+
+            effective_pre_check = _pre_with_task_scope
             if batch_owns is not None:
-                base_pre = pre_check
+                base_pre = effective_pre_check
                 workspace_root = self.execution.workspace.root
 
                 def _pre_with_owns() -> str | None:
@@ -1402,6 +1554,7 @@ class RuntimeSupport:
                 # 执行——复检未通过则额度分文不扣，任务书"确定未执行的操作不得
                 # 错误消耗授权额度"在最终准入点落实。
                 pre_check=effective_pre_check,
+                scheduled=scheduled is not None,
             )
             if result is None:
                 return None
@@ -1419,14 +1572,18 @@ class RuntimeSupport:
             auth_policy,
             approver=approver,
             approval_timeout_s=self.settings.approval_timeout_s,
+            approval_root=lambda: str(self.execution.workspace.root),
             clock=self.clock,
             on_ask=on_ask,
             on_decided=on_decided,
             spill=self.spill,
-            remember_approvals=self.settings.remember_approvals,
+            scheduled_origin=(scheduled.id, str(scheduled.payload["created_by"]))
+            if scheduled
+            else None,
+            remember_approvals=scheduled is None and self.settings.remember_approvals,
             # 全自动零弹窗：ALLOW 档位下三类守卫/风险门产生的 ASK 就地放行。
             # 默认开启（见 Settings.full_auto_no_ask），个别场景可配 UA_FULL_AUTO_NO_ASK=0 关闭。
-            full_auto_no_ask=self.settings.full_auto_no_ask,
+            full_auto_no_ask=scheduled is None and self.settings.full_auto_no_ask,
             # 外部工具独立授权：不随 full_auto_no_ask 自动放行，必须由配置显式打开。
             allow_external_tools=self.settings.allow_external_tools,
             # 与 Agent 共用一条总线：`tools/pre-execute` 的钩子是按会话/按 App 注册的，
@@ -1437,8 +1594,8 @@ class RuntimeSupport:
             # 后台无人值守执行守卫：OS 级沙盒接入前，后台轮次即使 ALLOW 也不自动执行
             # 宿主机命令/破坏性操作（降级为逐次审批，无审批人则拒绝）。只有显式开启
             # `task_driver_allow_unattended_exec` 才放开，且只对后台轮次生效。
-            unattended_exec_guard=background
-            and not self.settings.task_driver_allow_unattended_exec,
+            unattended_exec_guard=scheduled is not None
+            or (background and not self.settings.task_driver_allow_unattended_exec),
             validity_guard=_validity_guard,
             irreversible_guard=_irreversible_guard,
             admission_finalizer=_finalize_admission,
@@ -1518,6 +1675,19 @@ class RuntimeSupport:
             value = getattr(self, key, None)
             if value is not None:
                 services[key] = value
+        if (
+            scheduled is None
+            and not background
+            and not is_subagent
+            and self.scheduled_sender is not None
+        ):
+
+            async def schedule_root(source: str, target: str) -> str | None:
+                if source != str(log.session_id):
+                    return None
+                return await self.schedule_root(source, target)
+
+            services["schedule_root"] = schedule_root
         # P2-3：翻译 / OCR 复用当前会话模型（注册表是 Runtime 属性，reload_llm 后自动
         # 取到新对象；llm_selection 是当前会话绑定的模型档案，缺省时回落默认模型）。
         services["llm"] = self.llm
@@ -1574,12 +1744,54 @@ class RuntimeSupport:
         # 给子会话传的是它自己的注册表，于是子代理这里一定是 not None。
         # 少了这一条，提炼子会话也会去提炼——一条自己喂自己的链路，几轮之后
         # 每个会话都在生会话。
-        if tools is None and self.settings.experience_extract != "off":
+        if (
+            scheduled is None
+            and tools is None
+            and scope_id is None
+            and self.settings.experience_extract != "off"
+        ):
             services["experience_extract"] = ExtractHook(
                 mode=self.settings.experience_extract,
                 spawn=self._make_extract_spawner(log, profile=profile),
                 cancel=self._extract_cancel,
             )
+
+        if scheduled is not None:
+            # loop 会按用户文本里出现的任务号追溯正式任务。定时外部输入不是用户变更，
+            # 不提供该服务，也不向本轮暴露会话转发、调度、外接服务等非白名单能力。
+            @contextlib.contextmanager
+            def _scheduled_commit(
+                ctx: ToolContext, tool: str, path: str, verify_path: Callable[[], None]
+            ) -> Iterator[None]:
+                scheduler = self.scheduler
+                if scheduler is None or tool not in _SCHEDULED_FILE_TOOLS:
+                    raise PermissionError("定时写入缺少有效执行环境")
+                # 准备临时文件会让出执行权。仍在原 invoke Task 内复核原来那次准入，
+                # 不创建新授权、不再次扣额；同步替换期间不让暂停/撤销调度插队。
+                with scheduler.guard_prompt_commit(scheduled):
+                    try:
+                        verify_path()
+                        blocked = _validity_guard(ctx, tool)
+                        allowed, reason = _irreversible_guard(
+                            tool, {"path": path}, DangerLevel.WRITE
+                        )
+                        # 路径解析及宿主复核也可能跨越授权到期点；最后读原调用的实时边界。
+                        blocked = blocked or self.authorization.scheduled_commit_block_reason(
+                            ctx.session_id, tool, path
+                        )
+                    except Exception as exc:
+                        raise PermissionError("无法复核定时写入权限") from exc
+                    if ctx.cancel is not None and ctx.cancel.cancelled:
+                        raise PermissionError("本轮已停止，未提交文件")
+                    if blocked or not allowed:
+                        raise PermissionError(blocked or reason)
+                    yield
+
+            services = {
+                "execution": self.execution,
+                "scheduled_prompt": True,
+                "scheduled_commit": _scheduled_commit,
+            }
 
         cfg = config or AgentConfig(
             # 请求带了步数就按请求走。这是"通道耐心"而不是"机器能力"，
@@ -1696,6 +1908,21 @@ class RuntimeSupport:
         parallel_gate = asyncio.Semaphore(max(1, max_parallel))
 
         async def spawn(request: SubagentRequest, cancel: CancelToken | None) -> SubagentResult:
+            parent_task = self.unified_tasks.dispatch_for_session(str(parent_log.session_id))
+            parent_id = parent_task.id if parent_task is not None else None
+            if parent_task is not None:
+                try:
+                    self.unified_tasks.operation_scope(parent_task.id)
+                    if not request.readonly and parent_task.operation_mode.value == "read_only":
+                        raise ValueError("read-only task cannot delegate edits")
+                except Exception as exc:
+                    return SubagentResult(
+                        session_id="",
+                        text="",
+                        reason="blocked",
+                        steps=0,
+                        error=f"task delegation blocked: {type(exc).__name__}",
+                    )
             # 不可逆门禁：写型子代理会改工作区，属于不可逆动作。一旦登记处持久化
             # 降级（JSONL 追加失败），重启后无法判定其结果，故拒绝启动新写子代理。
             # 只读子代理无副作用，不受约束，继续并行。
@@ -1729,7 +1956,6 @@ class RuntimeSupport:
             if owns:
                 self._batch_owns[child_key] = owns
             # 当前统一任务的委派自动登记父子关系；子任务用隔离会话，授权只继承不放大。
-            parent_task = self.unified_tasks.current_for_session(str(parent_log.session_id))
             step_id = request.step_id
             child_task_id: str | None = None
             # 子代理 Agent 的取消通道在 finally 显式释放（不能只等 GC）。
@@ -1774,6 +2000,22 @@ class RuntimeSupport:
                         )
 
             try:
+                try:
+                    latest = self.unified_tasks.dispatch_for_session(str(parent_log.session_id))
+                    if (latest.id if latest is not None else None) != parent_id:
+                        raise ValueError("parent task binding changed during delegation")
+                    if parent_task is not None:
+                        self.unified_tasks.operation_scope(parent_task.id)
+                except Exception as exc:
+                    # new_session 有 await；父任务可能已暂停/撤权/换绑。此时尚未
+                    # 领取节点或创建子任务，以明确拒绝返回，finally 仍清理登记。
+                    return SubagentResult(
+                        session_id=child_key,
+                        text="",
+                        reason="blocked",
+                        steps=0,
+                        error=f"task delegation blocked: {type(exc).__name__}",
+                    )
                 if step_id:
                     # step_id 是可信绑定点：只允许绑到当前活动/阻塞任务的就绪节点，
                     # 防止子代理结论误写别人的 DAG 或写入已完成/失败节点。
@@ -1797,6 +2039,9 @@ class RuntimeSupport:
                         session_id=str(child_log.session_id),
                         authorization_ref=parent_task.links.authorization_ref,
                         actor=TaskActor.SYSTEM,
+                        operation_mode="read_only"
+                        if request.readonly
+                        else parent_task.operation_mode,
                     )
                 # 父给了 capabilities 就按它裁，没给就继承父的注册表（不是全量）。
                 # 两种路径都从 `registry` 出发，所以子代理**永远不会比父更大**。

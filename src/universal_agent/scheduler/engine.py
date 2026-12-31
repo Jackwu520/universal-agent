@@ -31,7 +31,8 @@ import asyncio
 import logging
 import secrets
 import uuid
-from collections.abc import Awaitable, Callable, Mapping
+from collections.abc import Awaitable, Callable, Coroutine, Mapping
+from contextlib import AbstractContextManager
 from datetime import datetime
 from typing import Any
 
@@ -60,7 +61,7 @@ from universal_agent.scheduler.contracts import (
     plan_due,
     to_utc,
 )
-from universal_agent.scheduler.store import SchedulerStore
+from universal_agent.scheduler.store import ScheduleChanged, SchedulerStore
 
 _LOGGER = logging.getLogger(__name__)
 
@@ -68,6 +69,7 @@ POLL_INTERVAL_S = 1.0
 
 TriggerOutcome = TriggerStatus | tuple[TriggerStatus, str] | None
 TriggerConsumer = Callable[[TriggerRecord], Awaitable[TriggerOutcome]]
+PromptSpawner = Callable[[Coroutine[Any, Any, None]], asyncio.Task[None]]
 
 
 def _normalize_outcome(outcome: TriggerOutcome) -> tuple[TriggerStatus, str | None]:
@@ -116,6 +118,10 @@ class UnifiedScheduler:
         # 串行化 tick：后台循环与外部显式 tick 并发时，避免同一触发实例被派发两次
         # （触发记录的 dedupe 保证记录不重复，这里再保证派发阶段也不重入）。
         self._tick_lock = asyncio.Lock()
+        # 只用于本进程串行化同一计划的补偿轮次；防重依据是磁盘上的认领，不是此表。
+        self._active_prompts: dict[str, str] = {}
+        self._spawn_prompt: PromptSpawner | None = None
+        self._require_prompt_root = False
         self._consumers: dict[ScheduleKind, TriggerConsumer] = {
             ScheduleKind.REMINDER: self._dispatch_reminder
         }
@@ -137,8 +143,47 @@ class UnifiedScheduler:
     def clock(self) -> Clock:
         return self._clock
 
-    def register_consumer(self, kind: ScheduleKind, consumer: TriggerConsumer) -> None:
+    def register_consumer(
+        self,
+        kind: ScheduleKind,
+        consumer: TriggerConsumer,
+        *,
+        spawn_prompt: PromptSpawner | None = None,
+        require_prompt_root: bool = False,
+    ) -> None:
+        if kind is ScheduleKind.SCHEDULE:
+            self._spawn_prompt = spawn_prompt
+            self._require_prompt_root = require_prompt_root
+        elif spawn_prompt is not None or require_prompt_root:
+            raise ValueError("only scheduled prompts support background delivery")
         self._consumers[kind] = consumer
+
+    def _unbound_prompt(self, schedule: ScheduleDefinition) -> bool:
+        # 真实模型宿主不推进、认领或耗尽旧版未绑根的提示计划。空提示仍按原协议报错。
+        return (
+            self._require_prompt_root
+            and schedule.kind is ScheduleKind.SCHEDULE
+            and bool(schedule.payload.get("prompt"))
+            and not schedule.execution_bound
+        )
+
+    def prompt_current(self, trigger: TriggerRecord) -> bool:
+        return self._store.prompt_current(trigger)
+
+    def guard_prompt_commit(self, trigger: TriggerRecord) -> AbstractContextManager[None]:
+        return self._store.guard_prompt_commit(trigger)
+
+    def bind_prompt_target(self, claim: TriggerRecord, target: str) -> TriggerRecord | None:
+        if not self.prompt_running(claim):
+            return None
+        return self._store.bind_prompt_target(claim, target)
+
+    def prompt_running(self, trigger: TriggerRecord) -> bool:
+        return self._active_prompts.get(trigger.schedule_id or "") == trigger.id
+
+    def _release_prompt(self, trigger: TriggerRecord) -> None:
+        if self.prompt_running(trigger):
+            self._active_prompts.pop(trigger.schedule_id or "", None)
 
     def get_consumer(self, kind: ScheduleKind) -> TriggerConsumer | None:
         """读取当前消费者，供组合根叠加统一任务入口而不丢掉既有消费者。"""
@@ -279,14 +324,24 @@ class UnifiedScheduler:
             scope=scope,
         )
 
-    def pause_schedule(self, schedule_id: str) -> ScheduleDefinition:
-        return self._store.pause_schedule(schedule_id, now=self._clock.now())
+    def pause_schedule(
+        self, schedule_id: str, *, expected_version: int | None = None
+    ) -> ScheduleDefinition:
+        return self._store.pause_schedule(
+            schedule_id, now=self._clock.now(), expected_version=expected_version
+        )
 
-    def resume_schedule(self, schedule_id: str) -> ScheduleDefinition:
-        return self._store.resume_schedule(schedule_id, now=self._clock.now())
+    def resume_schedule(
+        self, schedule_id: str, *, expected_version: int | None = None
+    ) -> ScheduleDefinition:
+        return self._store.resume_schedule(
+            schedule_id, now=self._clock.now(), expected_version=expected_version
+        )
 
-    def cancel_schedule(self, schedule_id: str) -> bool:
-        return self._store.cancel_schedule(schedule_id, now=self._clock.now())
+    def cancel_schedule(self, schedule_id: str, *, expected_version: int | None = None) -> bool:
+        return self._store.cancel_schedule(
+            schedule_id, now=self._clock.now(), expected_version=expected_version
+        )
 
     # ------------------------------------------------------------ 触发记录操作
 
@@ -333,6 +388,7 @@ class UnifiedScheduler:
             now = self._clock.now()
             await asyncio.to_thread(self._store.load)
             await self._recover_pending(now)
+            await asyncio.to_thread(self._store.settle_prompt_limits, now=now)
             created = await self._materialize_due(now)
             await self._dispatch_pending(now)
             return created
@@ -349,6 +405,8 @@ class UnifiedScheduler:
                 continue
             schedule = await asyncio.to_thread(self._store.get_schedule, schedule_id)
             if is_stale_schedule_trigger(schedule, trigger):
+                if trigger.delivery_uncertain:
+                    continue
                 await self._resolve_async(
                     trigger.id,
                     TriggerStatus.CANCELLED,
@@ -359,7 +417,8 @@ class UnifiedScheduler:
             if schedule is None:  # pragma: no cover - 定义缺失已被 stale 判定拦下
                 continue
             if (
-                schedule.id in recovered
+                self._unbound_prompt(schedule)
+                or schedule.id in recovered
                 or schedule.status is not ScheduleStatus.ACTIVE
                 or schedule.next_fire_at is None
                 or schedule.next_fire_at > trigger.scheduled_for
@@ -376,7 +435,8 @@ class UnifiedScheduler:
                 and item.schedule_version == trigger.schedule_version
                 and item.scheduled_for >= schedule.next_fire_at
             ]
-            latest_occurrence = max(item.scheduled_for for item in batch)
+            latest = max(batch, key=lambda item: item.scheduled_for)
+            latest_occurrence = latest.scheduled_for
             next_fire = next_future_after(
                 schedule, occurrence=latest_occurrence, now=latest_occurrence
             )
@@ -384,10 +444,13 @@ class UnifiedScheduler:
             await asyncio.to_thread(
                 self._store.advance_schedule,
                 schedule.id,
+                expected=schedule,
                 next_fire_at=next_fire,
                 complete=complete,
-                fired_count=len(batch),
+                # 部分补偿批可能已有旧实例因保留上限被裁剪，用物化序号补足水位。
+                fired_count=max(len(batch), latest.fire_count - schedule.fire_count),
                 fired_at=max(item.fired_at for item in batch),
+                last_trigger_id=latest.id,
                 now=now,
             )
             recovered.add(schedule.id)
@@ -401,6 +464,7 @@ class UnifiedScheduler:
             fresh = await asyncio.to_thread(self._store.get_schedule, snapshot.id)
             if (
                 fresh is None
+                or self._unbound_prompt(fresh)
                 or fresh.status is not ScheduleStatus.ACTIVE
                 or fresh.version != snapshot.version
             ):
@@ -408,21 +472,27 @@ class UnifiedScheduler:
             if fresh.next_fire_at is None or fresh.next_fire_at > now:
                 continue
             plan = plan_due(fresh, now)
-            if not plan.occurrences:
+            occurrences = plan.occurrences
+            limit = fresh.prompt_limit
+            if limit is not None:
+                occurrences = occurrences[: max(0, limit - fresh.fire_count)]
+            if not occurrences:
                 if plan.complete or plan.next_fire_at != fresh.next_fire_at:
                     await asyncio.to_thread(
                         self._store.advance_schedule,
                         fresh.id,
+                        expected=fresh,
                         next_fire_at=plan.next_fire_at,
                         complete=plan.complete,
                         fired_count=0,
                         fired_at=None,
+                        skipped=plan.skipped > 0 and not plan.occurrences,
                         now=now,
                     )
                 continue
             base_fire_count = fresh.fire_count
             batch: list[TriggerRecord] = []
-            for index, occurrence in enumerate(plan.occurrences):
+            for index, occurrence in enumerate(occurrences):
                 record = build_trigger_record(
                     fresh,
                     scheduled_for=occurrence.scheduled_for,
@@ -431,20 +501,27 @@ class UnifiedScheduler:
                     fire_count=base_fire_count + index + 1,
                     missed_count=occurrence.missed_count,
                 )
-                stored, created = await asyncio.to_thread(self._store.record_trigger, record)
+                try:
+                    stored, created = await asyncio.to_thread(self._store.record_trigger, record)
+                except ScheduleChanged:
+                    break
                 if created:
                     created_total += 1
                 batch.append(stored)
+            if len(batch) != len(occurrences):
+                continue
             # 故障注入点：触发记录已落盘、调度状态尚未推进。
             if self._fault_hook is not None:
                 self._fault_hook(batch[-1])
             await asyncio.to_thread(
                 self._store.advance_schedule,
                 fresh.id,
+                expected=fresh,
                 next_fire_at=plan.next_fire_at,
                 complete=plan.complete,
-                fired_count=len(plan.occurrences),
+                fired_count=len(batch),
                 fired_at=now,
+                last_trigger_id=batch[-1].id,
                 now=now,
             )
         return created_total
@@ -453,7 +530,11 @@ class UnifiedScheduler:
         pending = await asyncio.to_thread(self._store.list_triggers, status=TriggerStatus.PENDING)
         for trigger in pending:
             fresh_trigger = await asyncio.to_thread(self._store.get_trigger, trigger.id)
-            if fresh_trigger is None or fresh_trigger.status is not TriggerStatus.PENDING:
+            if (
+                fresh_trigger is None
+                or fresh_trigger.status is not TriggerStatus.PENDING
+                or fresh_trigger.delivery_uncertain
+            ):
                 continue
             if fresh_trigger.origin is TriggerOrigin.EVENT:
                 # 事件触发的规则有效性由事件服务在规则变更/恢复时维护（取消旧版本待处理
@@ -490,7 +571,71 @@ class UnifiedScheduler:
             consumer = self._consumers.get(kind) if kind is not None else None
             if consumer is None:
                 continue
+            if fresh_trigger.is_prompt:
+                if (
+                    schedule is None
+                    or self._unbound_prompt(schedule)
+                    or not schedule_id
+                    or schedule_id in self._active_prompts
+                ):
+                    continue
+                prompt = await asyncio.to_thread(
+                    self._store.claim_prompt, fresh_trigger, now=self._clock.now()
+                )
+                if prompt is None:
+                    continue
+                self._active_prompts[schedule_id] = prompt.id
+                if self._spawn_prompt is None:
+                    try:
+                        await self._deliver_prompt(consumer, prompt)
+                    finally:
+                        self._release_prompt(prompt)
+                else:
+                    delivery = self._deliver_prompt(consumer, prompt)
+                    try:
+                        task = self._spawn_prompt(delivery)
+                    except BaseException:
+                        self._release_prompt(prompt)
+                        delivery.close()
+                        raise
+
+                    # 首次调度前即被取消时，协程根本不会进入 try/finally。
+                    def finished(_: asyncio.Task[None], item: TriggerRecord = prompt) -> None:
+                        self._release_prompt(item)
+
+                    task.add_done_callback(finished)
+                continue
             await self._run_consumer(consumer, fresh_trigger, now)
+
+    async def _deliver_prompt(self, consumer: TriggerConsumer, trigger: TriggerRecord) -> None:
+        """耗时模型轮由 Runtime 持有、关停；本次实际结果而非入队成功才是终态。"""
+        detail: str | None
+        try:
+            try:
+                if not await asyncio.to_thread(self.prompt_current, trigger):
+                    status, detail = TriggerStatus.CANCELLED, "stale_trigger"
+                else:
+                    status, detail = _normalize_outcome(await consumer(trigger))
+            except asyncio.CancelledError:
+                # 关停可能发生在操作之后；保留认领，不捏造终态或自动重投。
+                raise
+            except Exception as exc:
+                self.last_error = f"scheduled prompt: {type(exc).__name__}"
+                _LOGGER.error("prompt delivery failed: %s (%s)", trigger.id, type(exc).__name__)
+                status, detail = TriggerStatus.FAILED, "delivery_unconfirmed"
+            await asyncio.to_thread(
+                self._store.transition_trigger,
+                trigger.id,
+                status,
+                now=self._clock.now(),
+                detail=detail,
+                claim=trigger,
+            )
+            await asyncio.to_thread(self._store.settle_prompt_limits, now=self._clock.now())
+        except Exception as exc:
+            # 结算失败不以第二次投递补救。重启后以触发库中真正提交的记录为准。
+            self.last_error = f"prompt receipt: {type(exc).__name__}"
+            _LOGGER.error("cannot save prompt receipt: %s (%s)", trigger.id, type(exc).__name__)
 
     async def _run_consumer(
         self, consumer: TriggerConsumer, trigger: TriggerRecord, now: datetime

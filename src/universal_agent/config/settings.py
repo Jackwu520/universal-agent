@@ -476,6 +476,9 @@ class Settings(StrictModel):
 
     @property
     def attachments_dir(self) -> Path:
+        return self.attachments_for(self.workspace)
+
+    def attachments_for(self, workspace: Path) -> Path:
         """截图等附件的落盘目录。
 
         附件引用要能被 agent 以**工作区相对路径** `read_file` 读到（ChatAttachmentStore
@@ -492,12 +495,12 @@ class Settings(StrictModel):
         """
         data = self.data_dir
         try:
-            inside = data.resolve().is_relative_to(self.workspace.resolve())
+            inside = data.resolve().is_relative_to(workspace.resolve())
         except OSError:
             inside = False
         if inside:
             return data / "attachments"
-        return self.workspace / "attachments"
+        return workspace / "attachments"
 
     @property
     def media_frames_dir(self) -> Path:

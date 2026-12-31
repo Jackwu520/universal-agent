@@ -1,4 +1,4 @@
-import { useEffect, useMemo, useState } from 'react'
+import { useEffect, useId, useMemo, useState } from 'react'
 
 import { api } from '../../core/api/client'
 import { MemberIcon } from './MemberIcon'
@@ -6,6 +6,8 @@ import type { ModelsView, AgentCard, GroupRouting, WorkspaceOption } from '../..
 import { Icon } from '../../shared/Icon'
 import { Modal } from '../../shared/Modal'
 import { useEscape } from '../../shared/useDismiss'
+
+import './teamCreate.css'
 
 /** 比较两个本机路径是否指向同一目录（容忍 Windows 分隔符差异与结尾斜杠）。 */
 function samePath(a: string, b: string): boolean {
@@ -84,6 +86,7 @@ export function NewSessionDialog({
   onOpenAgents,
   workspacePath = null,
 }: NewSessionDialogProps) {
+  const teamId = useId()
   const [kind, setKind] = useState(initialKind)
   const [title, setTitle] = useState(preset?.title ?? '')
   const [amo, setAmo] = useState(preset?.modelId === undefined ? initialModelId ?? '' : preset.modelId ?? '')
@@ -286,16 +289,46 @@ export function NewSessionDialog({
     }
   }
 
+  const titleField = (
+    <label className={kind === 'group' ? 'team-create__field' : 'newsession__titlefield'}>
+      <span>会话名称（可选）</span>
+      <input
+        type="text"
+        value={title}
+        maxLength={200}
+        disabled={busy}
+        placeholder={kind === 'group' ? '留空则命名为「群聊」' : '留空则命名为「个人会话」'}
+        onChange={(event) => setTitle(event.target.value)}
+        onKeyDown={(event) => {
+          if (event.key === 'Enter') void submit()
+        }}
+      />
+    </label>
+  )
+  const modeClass = kind === 'group' ? 'team-create__mode' : 'newsession__mode'
+
   return (
     <Modal
       onClose={onClose}
       label="新建会话"
-      className={kind === 'group' ? 'newsession__box team-builder' : 'newsession__box'}
+      className={kind === 'group' ? 'team-create' : 'newsession__box'}
       backdropClosable={!busy}
       escapeClosable={false}
     >
-      <div className="newsession__head">
-        <h2 className="newsession__title">{kind === 'group' ? '组建协作团队' : '新建会话'}</h2>
+      <div className={kind === 'group' ? 'team-create__head' : 'newsession__head'}>
+        {kind === 'group' ? (
+          <>
+            <span className="team-create__emblem" aria-hidden="true">
+              <Icon name="users" size={23} />
+            </span>
+            <div className="team-create__heading">
+              <h2 className="team-create__title">组建协作团队</h2>
+              <p className="team-create__intro">选好成员与协作方式，让不同的专长围绕同一个任务工作。</p>
+            </div>
+          </>
+        ) : (
+          <h2 className="newsession__title">新建会话</h2>
+        )}
         <button
           type="button"
           className="icon-btn"
@@ -307,237 +340,346 @@ export function NewSessionDialog({
         </button>
       </div>
 
-      <div className="newsession__modes" role="group" aria-label="会话类型">
+      <div
+        className={kind === 'group' ? 'team-create__modes' : 'newsession__modes'}
+        role="group"
+        aria-label="会话类型"
+      >
         <button
           type="button"
-          className={`newsession__mode${kind === 'chat' ? ' is-on' : ''}`}
+          className={`${modeClass}${kind === 'chat' ? ' is-on' : ''}`}
           aria-pressed={kind === 'chat'}
           disabled={busy}
           onClick={() => setKind('chat')}
         >
+          {kind === 'group' && <Icon name="message" size={14} />}
           普通会话
         </button>
         <button
           type="button"
-          className={`newsession__mode${kind === 'group' ? ' is-on' : ''}`}
+          className={`${modeClass}${kind === 'group' ? ' is-on' : ''}`}
           aria-pressed={kind === 'group'}
           disabled={busy}
           onClick={() => setKind('group')}
         >
+          {kind === 'group' && <Icon name="users" size={14} />}
           多智能体群聊
         </button>
       </div>
 
-      <p className="newsession__hint">
-        {kind === 'chat'
-          ? '新会话默认不绑定项目。创建后可以随时在会话顶部选择电脑上的任意项目文件夹、切换工作区，或为这个会话创建独立 Git Worktree。'
-          : '群聊共享只读目录。外部成员领取独立写任务后才能改文件，提交后由你审阅。'}
-      </p>
+      {kind === 'chat' ? (
+        <>
+          <p className="newsession__hint">
+            新会话默认不绑定项目。创建后可以随时在会话顶部选择电脑上的任意项目文件夹、切换工作区，或为这个会话创建独立 Git Worktree。
+          </p>
+          {titleField}
+        </>
+      ) : (
+        <div className="team-create__body">
+          <p className="team-create__notice">
+            <Icon name="check" size={15} />
+            <span>群聊共享只读目录。外部成员领取独立写任务后才能改文件，提交后由你审阅。</span>
+          </p>
 
-      <label className="newsession__titlefield">
-        <span>会话名称（可选）</span>
-        <input
-          type="text"
-          value={title}
-          maxLength={200}
-          disabled={busy}
-          placeholder={kind === 'group' ? '留空则命名为「群聊」' : '留空则命名为「个人会话」'}
-          onChange={(event) => setTitle(event.target.value)}
-          onKeyDown={(event) => {
-            if (event.key === 'Enter') void submit()
-          }}
-        />
-      </label>
-
-      {kind === 'group' && (
-        <div className="newsession__group">
-          <div className="newsession__field">
-            <span>工作区</span>
-            <div className="newsession__wsrow">
-              <select
-                aria-label="群聊工作区"
-                value={workspaceValue}
-                disabled={busy || picking}
-                onChange={(event) => setWorkspace(event.target.value || null)}
-              >
-                {!workspace && <option value="">当前没有工作区</option>}
-                {selectableWorkspaces.map((item) => (
-                  <option key={item.path} value={item.path}>
-                    {item.path}
-                  </option>
-                ))}
-              </select>
-              <button
-                type="button"
-                className="btn btn--sm"
-                onClick={() => void pickFolder()}
-                disabled={busy || picking}
-                title="从电脑任意盘符选择项目文件夹"
-              >
-                <Icon name="folderOpen" size={13} />
-                {picking ? '等待选择…' : '选择文件夹…'}
-              </button>
+          <section className="team-create__section" aria-labelledby={`${teamId}-basics`}>
+            <div className="team-create__sectionhead">
+              <span className="team-create__step" aria-hidden="true">01</span>
+              <div className="team-create__sectionheading">
+                <h3 id={`${teamId}-basics`}>团队信息</h3>
+                <p>给这次协作一个名字，并选择共享的项目目录。</p>
+              </div>
             </div>
-            <span className="newsession__wshint">
-              领取写任务需要 Git 仓库根目录。
-            </span>
-          </div>
+            <div className="team-create__basics">
+              {titleField}
+              <div className="team-create__field">
+                <label htmlFor={`${teamId}-workspace`}>工作区</label>
+                <div className="team-create__workspace">
+                  <select
+                    id={`${teamId}-workspace`}
+                    aria-label="群聊工作区"
+                    aria-describedby={`${teamId}-workspace-hint`}
+                    title={workspaceValue || undefined}
+                    value={workspaceValue}
+                    disabled={busy || picking}
+                    onChange={(event) => setWorkspace(event.target.value || null)}
+                  >
+                    {!workspace && <option value="">当前没有工作区</option>}
+                    {selectableWorkspaces.map((item) => (
+                      <option key={item.path} value={item.path}>
+                        {item.path}
+                      </option>
+                    ))}
+                  </select>
+                  <button
+                    type="button"
+                    className="btn btn--sm"
+                    onClick={() => void pickFolder()}
+                    disabled={busy || picking}
+                    title="从电脑任意盘符选择项目文件夹"
+                  >
+                    <Icon name="folderOpen" size={14} />
+                    {picking ? '等待选择…' : '选择文件夹…'}
+                  </button>
+                </div>
+                <small id={`${teamId}-workspace-hint`} className="team-create__help">
+                  领取写任务需要 Git 仓库根目录。
+                </small>
+              </div>
+            </div>
+            {onRemember && (
+              <label className="team-create__remember">
+                <input
+                  type="checkbox"
+                  checked={remember}
+                  disabled={busy}
+                  onChange={(event) => setRemember(event.target.checked)}
+                />
+                <span>保存为常用团队（同名覆盖，仅本机）</span>
+              </label>
+            )}
+          </section>
 
-          <div className="newsession__field member-list">
-            <div className="newsession__fieldhead">
-              <span className="newsession__fieldlabel">参与者（{chosen.length}/8）</span>
-              <span className="newsession__links">
+          <section className="team-create__section" aria-labelledby={`${teamId}-members`}>
+            <div className="team-create__sectionhead">
+              <span className="team-create__step" aria-hidden="true">02</span>
+              <div className="team-create__sectionheading">
+                <h3 id={`${teamId}-members`}>参与者（{chosen.length}/8）</h3>
+                <p>选择 1–8 位成员，选中后可分别指定模型和主持人。</p>
+              </div>
+              <div className="team-create__actions">
                 {onRefreshAgents && (
                   <button
                     type="button"
-                    className="newsession__link"
+                    className="team-create__link"
                     onClick={() => void refreshAgents()}
                     disabled={busy || refreshing}
                   >
+                    <Icon name="refresh" size={13} />
                     {refreshing ? '探测中…' : '重新探测'}
                   </button>
                 )}
                 {onOpenAgents && (
                   <button
                     type="button"
-                    className="newsession__link"
+                    className="team-create__link"
                     onClick={onOpenAgents}
                     disabled={busy}
                   >
                     智能体面板…
+                    <Icon name="chevronRight" size={13} />
                   </button>
                 )}
-              </span>
+              </div>
             </div>
-            <div className="newsession__participants">
-              {options.map(({agent_id:id, name, hint}) => {
+            <div className="team-create__members">
+              {options.map(({ agent_id: id, name, hint }) => {
                 const enabled = Boolean(selected[id])
                 const builtin = id === BUILTIN_OPTION.agent_id
                 const host = selectedHost?.agent_id === id
                 const model = overrides[id] ?? ''
                 const candidates = new Set((models?.models ?? [])
                   .filter(p => id === 'cli:codex' ? /openai|codex/i.test(p.provider) : /anthropic|claude/i.test(p.provider))
-                  .map(p => p.model).filter(v=>/^[A-Za-z0-9][A-Za-z0-9._:/-]{0,95}$/.test(v)))
-                const saved = preset?.participants?.find(p=>p.agent_id===id)?.model
+                  .map(p => p.model).filter(v => /^[A-Za-z0-9][A-Za-z0-9._:/-]{0,95}$/.test(v)))
+                const saved = preset?.participants?.find(p => p.agent_id === id)?.model
                 if (saved) candidates.add(saved)
-                return <div key={id} className={'member-card' + (enabled ? ' selected' : '')}>
-                  <div className="member-heading">
-                    <label>
-                      <input type="checkbox" checked={enabled} aria-label={name}
-                        disabled={busy || (!enabled && chosen.length >= 8)} onChange={()=>toggle(id)}/>
-                      <MemberIcon id={id}/>
-                      <span><b>{name}</b><small>{hint}</small></span>
-                    </label>
-                    {enabled && <button type="button" disabled={busy || host} className="host-pick"
-                      onClick={()=>setHostId(id)}>{host?'主持人':'设为主持'}</button>}
+                return (
+                  <div
+                    key={id}
+                    className={`team-create__member${enabled ? ' is-selected' : ''}`}
+                    role="group"
+                    aria-label={`${name}成员设置`}
+                  >
+                    <div className="team-create__memberhead">
+                      <label className="team-create__memberpick">
+                        <input
+                          type="checkbox"
+                          checked={enabled}
+                          aria-label={name}
+                          disabled={busy || (!enabled && chosen.length >= 8)}
+                          onChange={() => toggle(id)}
+                        />
+                        <MemberIcon id={id} />
+                        <span className="team-create__identity">
+                          <span className="team-create__membername">
+                            <b>{name}</b>
+                            {enabled && <span className="team-create__selected" aria-hidden="true">已加入</span>}
+                          </span>
+                          <small>{hint}</small>
+                        </span>
+                      </label>
+                      {enabled && (
+                        <button
+                          type="button"
+                          disabled={busy || host}
+                          className="team-create__host"
+                          aria-pressed={host}
+                          onClick={() => setHostId(id)}
+                        >
+                          {host && <Icon name="check" size={12} />}
+                          {host ? '主持人' : '设为主持'}
+                        </button>
+                      )}
+                    </div>
+                    {enabled && (
+                      <div className="team-create__membermodel">
+                        <span>模型</span>
+                        {builtin ? (
+                          <select aria-label="阿墨模型" value={amo} disabled={busy} onChange={e => setAmo(e.target.value)}>
+                            <option value="">跟随默认 · {models?.models.find(p => p.id === models.default_id)?.model || '系统配置'}</option>
+                            {missingModel && <option value={amo} disabled>原档案不可用，请重新选择</option>}
+                            {models?.models.map(p => <option key={p.id} value={p.id}>{p.name} · {p.model}</option>)}
+                          </select>
+                        ) : (
+                          <>
+                            <select
+                              aria-label={name + ' 模型'}
+                              value={manual[id] ? '@custom' : model}
+                              disabled={busy}
+                              onChange={e => {
+                                const value = e.target.value
+                                setManual(prev => ({ ...prev, [id]: value === '@custom' }))
+                                if (value !== '@custom') setOverrides(prev => ({ ...prev, [id]: value }))
+                              }}
+                            >
+                              <option value="">跟随本机配置</option>
+                              {[...candidates].map(v => <option value={v} key={v}>{v}</option>)}
+                              <option value="@custom">输入模型 ID…</option>
+                            </select>
+                            {manual[id] && (
+                              <input
+                                type="text"
+                                value={model}
+                                disabled={busy}
+                                maxLength={96}
+                                placeholder="填写 CLI 支持的模型 ID"
+                                aria-label={name + ' 模型 ID'}
+                                onChange={e => setOverrides(prev => ({ ...prev, [id]: e.target.value }))}
+                              />
+                            )}
+                          </>
+                        )}
+                      </div>
+                    )}
                   </div>
-                  {enabled && <div className="member-model">
-                    <span>模型</span>
-                    {builtin ? <select aria-label="阿墨模型" value={amo} disabled={busy} onChange={e=>setAmo(e.target.value)}>
-                      <option value="">跟随默认 · {models?.models.find(p=>p.id===models.default_id)?.model || '系统配置'}</option>
-                      {missingModel && <option value={amo} disabled>原档案不可用，请重新选择</option>}
-                      {models?.models.map(p=><option key={p.id} value={p.id}>{p.name} · {p.model}</option>)}
-                    </select> : <>
-                      <select aria-label={name+' 模型'} value={manual[id] ? '@custom' : model} disabled={busy}
-                        onChange={e=>{
-                          const value=e.target.value
-                          setManual(prev=>({...prev,[id]:value==='@custom'}))
-                          if(value!=='@custom') setOverrides(prev=>({...prev,[id]:value}))
-                        }}>
-                        <option value="">跟随本机配置</option>
-                        {[...candidates].map(v=><option value={v} key={v}>{v}</option>)}
-                        <option value="@custom">输入模型 ID…</option>
-                      </select>
-                      {manual[id] && <input type="text" value={model} disabled={busy} maxLength={96}
-                        placeholder="填写 CLI 支持的模型 ID" aria-label={name+' 模型 ID'}
-                        onChange={e=>setOverrides(prev=>({...prev,[id]:e.target.value}))}/>}
-                    </>}
-                  </div>}
-                </div>
+                )
               })}
-              {chosen.some(p=>p.agent_id.startsWith('cli:')) && <small className="model-tip">
+            </div>
+            {chosen.length === 0 && (
+              <p className="team-create__status" role="status">还没有选择成员。请至少勾选一位参与者。</p>
+            )}
+            {chosen.some(p => p.agent_id.startsWith('cli:')) && (
+              <p className="team-create__help team-create__modeltip">
                 外部模型建议来自本机同厂商档案和团队预设。仅传模型 ID，账号权限及密钥由各自的 CLI 管理。
-              </small>}
-              {agents.length === 0 && (
-                <p className="newsession__note">
-                  没有探测到已启用的外部智能体（Claude Code / Codex）：可在左侧「智能体」面板里发现并启用，或点上方「重新探测」。
-                </p>
-              )}
-              {otherInstalled.length > 0 && (
-                <details className="newsession__note"><summary>其他已安装的智能体（{otherInstalled.length}）</summary><p>
+              </p>
+            )}
+            {agents.length === 0 && (
+              <div className="team-create__empty">
+                <Icon name="users" size={20} />
+                <div>
+                  <strong>先从阿墨开始，也可以邀请更多成员</strong>
+                  <p>没有探测到已启用的外部智能体（Claude Code / Codex）：可在「智能体」面板里发现并启用。</p>
+                  {onRefreshAgents && <p>安装或启用后，点击上方「重新探测」更新成员列表。</p>}
+                </div>
+              </div>
+            )}
+            {otherInstalled.length > 0 && (
+              <details className="team-create__other">
+                <summary>其他已安装的智能体（{otherInstalled.length}）</summary>
+                <p>
                   已安装但暂不能加入群聊：
                   {otherInstalled.map((item) => `${item.name}（${item.reason}）`).join('、')}。
                   群聊目前仅适配 Claude Code / Codex（需本机已安装并启用）。
-                </p></details>
-              )}
-            </div>
-          </div>
+                </p>
+              </details>
+            )}
+            {preset?.participants?.some(p => !options.some(o => o.agent_id === p.agent_id)) && (
+              <p className="team-create__status" role="status">部分预设成员不可用，仅会添加上方已勾选的成员。</p>
+            )}
+          </section>
 
-          {preset?.participants?.some(p=>!options.some(o=>o.agent_id===p.agent_id)) &&
-            <p role="status">部分预设成员不可用，仅会添加上方已勾选的成员。</p>}
-          {onRemember && <label className="remember-team"><input type="checkbox" checked={remember} disabled={busy} onChange={e=>setRemember(e.target.checked)}/> 保存为常用团队（同名覆盖，仅本机）</label>}
-          <div className="team-rules">
-          <strong>协作方式</strong>
-          <div className="newsession__field newsession__field--row">
-            <label>
-              <span>主持</span>
-              <select
-                aria-label="群聊主持"
-                value={chosen.some((option) => option.agent_id === hostId) ? hostId : (chosen[0]?.agent_id ?? '')}
-                disabled={busy || chosen.length === 0}
-                onChange={(event) => setHostId(event.target.value)}
-              >
-                {chosen.map((option) => (
-                  <option key={option.agent_id} value={option.agent_id}>
-                    {option.name}
-                  </option>
-                ))}
-              </select>
-            </label>
-            <label>
-              <span>消息发给谁</span>
-              <select
-                aria-label="默认路由"
-                value={routing}
-                disabled={busy}
-                onChange={(event) => setRouting(event.target.value as GroupRouting)}
-              >
-                {ROUTINGS.map((item) => (
-                  <option key={item.value} value={item.value} title={item.hint}>
-                    {item.label}
-                  </option>
-                ))}
-              </select>
-            </label>
-            <label>
-              <span>最多轮次</span>
-              <input
-                type="number"
-                min={1}
-                max={200}
-                aria-label="轮次预算"
-                value={budgetText}
-                disabled={busy}
-                onChange={(event) => setBudgetText(event.target.value)}
-              />
-            </label>
-          </div>
-          <p className="route-preview" aria-live="polite">
-            {routing==='host' ? '只发给主持人 ' + (selectedHost?.name ?? '（未选择）') :
-              routing==='parallel' ? '每条消息同时发给 ' + chosen.length + ' 位成员，每人回复一次。' :
-              '使用 @ 点名，只让指定的成员回复。'}
-          </p>
-          </div>
+          <section className="team-create__section" aria-labelledby={`${teamId}-rules`}>
+            <div className="team-create__sectionhead">
+              <span className="team-create__step" aria-hidden="true">03</span>
+              <div className="team-create__sectionheading">
+                <h3 id={`${teamId}-rules`}>协作方式</h3>
+                <p>明确由谁回应，并为本次协作设置轮次上限。</p>
+              </div>
+            </div>
+            <div className="team-create__settings">
+              <label className="team-create__field">
+                <span>主持人</span>
+                <select
+                  aria-label="群聊主持"
+                  value={chosen.some((option) => option.agent_id === hostId) ? hostId : (chosen[0]?.agent_id ?? '')}
+                  disabled={busy || chosen.length === 0}
+                  onChange={(event) => setHostId(event.target.value)}
+                >
+                  {chosen.length === 0 && <option value="">请先选择成员</option>}
+                  {chosen.map((option) => (
+                    <option key={option.agent_id} value={option.agent_id}>
+                      {option.name}
+                    </option>
+                  ))}
+                </select>
+              </label>
+              <label className="team-create__field">
+                <span>消息发给谁</span>
+                <select
+                  aria-label="默认路由"
+                  value={routing}
+                  disabled={busy}
+                  onChange={(event) => setRouting(event.target.value as GroupRouting)}
+                >
+                  {ROUTINGS.map((item) => (
+                    <option key={item.value} value={item.value} title={item.hint}>
+                      {item.label}
+                    </option>
+                  ))}
+                </select>
+              </label>
+              <label className="team-create__field">
+                <span>最多轮次</span>
+                <input
+                  type="number"
+                  min={1}
+                  max={200}
+                  aria-label="轮次预算"
+                  aria-describedby={`${teamId}-budget-hint`}
+                  value={budgetText}
+                  disabled={busy}
+                  onChange={(event) => setBudgetText(event.target.value)}
+                />
+              </label>
+            </div>
+            <p className="team-create__route" aria-live="polite">
+              <Icon name="message" size={14} />
+              <span>
+                {routing === 'host' ? '只发给主持人 ' + (selectedHost?.name ?? '（未选择）') :
+                  routing === 'parallel' ? '每条消息同时发给 ' + chosen.length + ' 位成员，每人回复一次。' :
+                  '使用 @ 点名，只让指定的成员回复。'}
+              </span>
+            </p>
+            <p id={`${teamId}-budget-hint`} className="team-create__help team-create__budgethint">轮次预算可设为 1–200 的整数。</p>
+          </section>
         </div>
       )}
 
       {error && (
-        <p className="newsession__error" role="alert">
+        <p className={kind === 'group' ? 'team-create__error' : 'newsession__error'} role="alert">
           {error}
         </p>
       )}
 
-      <div className="newsession__foot">
+      <div className={kind === 'group' ? 'team-create__foot' : 'newsession__foot'}>
+        {kind === 'group' && (
+          <p className="team-create__summary" aria-live="polite">
+            <Icon name="users" size={18} />
+            <span>
+              <strong>{chosen.length > 0 ? `已选 ${chosen.length} 位成员` : '尚未选择成员'}</strong>
+              <small>{selectedHost ? `主持人 · ${selectedHost.name}` : '至少选择一位成员开始协作'}</small>
+            </span>
+          </p>
+        )}
         <button type="button" className="btn" onClick={onClose} disabled={busy}>
           取消
         </button>
@@ -547,6 +689,7 @@ export function NewSessionDialog({
           onClick={() => void submit()}
           disabled={busy}
         >
+          {kind === 'group' && <Icon name={busy ? 'loader' : 'plus'} size={16} />}
           {busy ? '创建中…' : kind === 'group' ? '创建群聊' : '创建会话'}
         </button>
       </div>

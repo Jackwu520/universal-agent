@@ -7,7 +7,7 @@
 协议契约（前后端共同遵守）：
 
 - `WS /terminal/stream?cols=<n>&rows=<n>`：鉴权与 `/voice/stream` 同一管理凭据
-  （cookie `ua_admin` / query `token=` / header `x-ua-control-token`），并且要求
+  （设备 cookie `ua_admin` / 本机 header `x-ua-control-token`），并且要求
   回环地址；未授权在 accept 之前 `close(4403)`（真实 uvicorn 下表现为握手 403）。
 - 依赖：Windows 的 ConPTY 由可选依赖 `pywinpty` 提供，POSIX 用标准库 `pty`；
   缺依赖时发 `{"type":"error","code":"UNAVAILABLE",...}` 后 `close(1011)`。
@@ -40,6 +40,7 @@ from universal_agent.interfaces.api.product_support import ApiDeps
 from universal_agent.interfaces.api.ws_auth import (
     WS_BAD_AUTH_CODE,
     authorize_websocket,
+    open_ws_resource,
     send_ws_error,
 )
 
@@ -373,11 +374,13 @@ def register_terminal_routes(
             return
 
         session: TerminalSession | None = None
-        session_closed = False
+        close_scheduled = False
         factory = open_session or _open_terminal_session
         try:
             try:
-                session = await asyncio.to_thread(factory, root, cols, rows, _terminal_env())
+                session = await open_ws_resource(
+                    websocket, lambda: factory(root, cols, rows, _terminal_env())
+                )
             except ImportError as exc:
                 await _send_error(websocket, "UNAVAILABLE", str(exc))
                 await websocket.close(code=1011)
@@ -406,8 +409,10 @@ def register_terminal_routes(
                 for task in pending:
                     task.cancel()
                 # 先关 PTY（让阻塞在 read 上的线程立刻返回），再等两边收尾。
-                await asyncio.to_thread(_safe_close, session)
-                session_closed = True
+                # 提交后即移交唯一关闭权。撤权取消等待时，线程仍负责完成清理。
+                closing = asyncio.get_running_loop().run_in_executor(None, _safe_close, session)
+                close_scheduled = True
+                await asyncio.shield(closing)
                 # 逐个收割已取消的子任务：不用 gather（对已取消子任务组 gather，外层再被
                 # 取消时 _GatheringFuture.cancel 返回 False，会触发二次取消并抛出无消息
                 # 的 CancelledError，anyio 识别不了导致 TestClient 退出时偶发崩溃）。
@@ -427,7 +432,7 @@ def register_terminal_routes(
         finally:
             # finally 里不做 await：即便处理协程被取消（TestClient 退出/服务端关停），
             # 关闭子进程与归还并发槽位也一定发生。
-            if session is not None and not session_closed:
+            if session is not None and not close_scheduled:
                 threading.Thread(
                     target=_safe_close,
                     args=(session,),

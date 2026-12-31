@@ -3,6 +3,7 @@ import { FitAddon } from '@xterm/addon-fit'
 import { Terminal } from '@xterm/xterm'
 import '@xterm/xterm/css/xterm.css'
 
+import { requestAuthCheck } from '../../core/api/request'
 import { Icon } from '../../shared/Icon'
 import { baseName } from '../../shared/path'
 
@@ -12,7 +13,7 @@ interface TerminalTabProps {
   command?: string
   /** 面板打开且停在本页签时为真；隐藏时不抢占焦点，但连接保持。 */
   active: boolean
-  /** 当前工作区路径（仅展示；后端把终端 cwd 固定为工作区根目录）。 */
+  /** 后端全局工作区提示，仅用于填入命令的启动目录比对；不冒充真实 cwd。 */
   workspace: string | null
   /** 关闭终端页签（由底部面板收起，后端随之终止子进程）。 */
   onClose?: () => void
@@ -214,8 +215,9 @@ export function TerminalTab({ command, active, workspace, onClose }: TerminalTab
       // 具体原因由随后的 onclose / error 帧补齐；这里只保证状态不悬空。
       setConn((prev) => (prev === 'ready' ? 'closed' : prev))
     }
-    socket.onclose = () => {
+    socket.onclose = event => {
       if (wsRef.current !== socket) return
+      if (event?.code === 4403 || event?.code === 1006) requestAuthCheck()
       wsRef.current = null
       setConn((prev) => (prev === 'error' ? 'error' : 'closed'))
     }
@@ -270,17 +272,17 @@ export function TerminalTab({ command, active, workspace, onClose }: TerminalTab
 
   return (
     <div className="term">
-      {/* PyCharm 工具窗页签栏：左侧「终端」标题 + 会话页签「本地 ×」，右侧状态与轻量操作 */}
+      {/* 这是后端全局 PTY，不是浏览器本机或当前会话的隔离执行器。 */}
       <div className="term__bar">
         <span className="term__title">终端</span>
         <div
           className="term__tab is-active"
           role="tab"
           aria-selected="true"
-          title={cwd ?? workspace ?? '本地终端'}
+          title={cwd ? `后端终端 · 启动目录：${cwd}` : '后端终端 · 启动目录尚未确认'}
           onClick={() => termRef.current?.focus()}
         >
-          <span className="term__tabname">{baseName(cwd ?? workspace ?? '') || '本地'}</span>
+          <span className="term__tabname">{cwd ? baseName(cwd) || cwd : '后端终端'}</span>
           {onClose && (
             <button
               type="button"
@@ -305,7 +307,7 @@ export function TerminalTab({ command, active, workspace, onClose }: TerminalTab
         <span
           className={`term__state is-${conn}`}
           role="status"
-          title={cwd ?? workspace ?? undefined}
+          title={cwd ? `启动目录：${cwd}（不是 shell 当前目录）` : '等待后端报告启动目录'}
         >
           <span className="term__dot" aria-hidden="true" />
           <span>{statusText}</span>
@@ -330,6 +332,12 @@ export function TerminalTab({ command, active, workspace, onClose }: TerminalTab
           <Icon name="refresh" size={13} />
         </button>
       </div>
+      <div className="term__context" aria-label="终端执行信息">
+        <span>后端全局终端 · 非会话执行根</span>
+        <span>启动目录：{cwd ?? '尚未确认'}（不是 shell 当前目录）</span>
+        <span>执行权限：后端未报告 · 隔离状态：后端未报告</span>
+        <span>切换会话或工作区会结束终端；重新打开不会重放命令。</span>
+      </div>
       {error && (
         <div className="term__error" role="alert" title={cwd ?? undefined}>
           {error}
@@ -340,7 +348,7 @@ export function TerminalTab({ command, active, workspace, onClose }: TerminalTab
         ref={hostRef}
         role="application"
         aria-label="终端"
-        title={cwd ?? workspace ?? undefined}
+        title={cwd ? `启动目录：${cwd}` : '启动目录尚未确认'}
       />
     </div>
   )

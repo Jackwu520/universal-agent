@@ -27,7 +27,7 @@ interface TerminalDockProps {
   /** 终端面板是否展开。 */
   open: boolean
   onToggle: () => void
-  /** 当前工作区路径（仅展示；后端把终端 cwd 固定为工作区根目录）。 */
+  /** 后端全局工作区提示，仅用于填入命令的目录比对；不是会话执行根。 */
   workspace: string | null
 }
 
@@ -92,7 +92,7 @@ export function TerminalDock({ command, open, onToggle, workspace }: TerminalDoc
             onPointerCancel={onGripUp}
           />
           <div className="termdock__body">
-            <TerminalTab command={command} key={workspace ?? ''} active workspace={workspace} onClose={onToggle} />
+            <TerminalTab command={command} active workspace={workspace} onClose={onToggle} />
           </div>
         </>
       )}

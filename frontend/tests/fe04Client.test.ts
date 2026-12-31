@@ -38,6 +38,36 @@ async function capture(url: string, run: () => Promise<unknown>) {
 }
 
 describe('FE-04 产品 API 客户端', () => {
+  it('审批中心和精确查单使用产品投影、不缓存，决定只允许一次并带原版本', async () => {
+    const list = await capture('/authz/approvals?product=true', () => api.approvalRecords())
+    const one = await capture('/authz/approvals?product=true&record_id=apr_a%2B%3F', () => api.approvalRecords('apr_a+?'))
+    expect(list.cache).toBe('no-store')
+    expect(one.cache).toBe('no-store')
+    const write = await capture('/authz/approvals/apr_a%2B%3F/decide', () => api.decideRecord('apr_a+?', 4, false))
+    expect(write.method).toBe('POST')
+    expect(JSON.parse(String(write.body))).toEqual({ approved: false, version: 4, scope: 'once' })
+  })
+
+  it('项目创建只写一次任务，目录是预期根，总轮数与服务端单轮策略分开', async () => {
+    const policy = await capture('/settings/effective', () => api.taskPolicy())
+    expect(policy.cache).toBe('no-store')
+    const draft = {
+      task_id: 'project-test', session_id: 'sid', workspace_root: 'D:\\project',
+      name: '文档', objective: '生成报告', deliverables: ['report.md'],
+      round_limit: 12, operation_mode: 'limited_edit' as const,
+      conditions: [{ kind: 'file_exists' as const, path: 'report.md' }],
+    }
+    const init = await capture('/tasks', () => api.createTask(draft))
+    expect(init.method).toBe('POST')
+    expect(JSON.parse(String(init.body))).toEqual(draft)
+  })
+
+  it('追加轮数只发增量和已展示的任务修订', async () => {
+    const init = await capture('/tasks/task%2B1/round-budget', () => api.extendTaskBudget('task+1', 4, 3))
+    expect(init.method).toBe('POST')
+    expect(JSON.parse(String(init.body))).toEqual({ expected_revision: 4, additional_rounds: 3 })
+  })
+
   it('暂停 / 恢复 / 清除 / 重新核验目标：带真实 goal_id 与 revision', async () => {
     let init = await capture('/sessions/s1/goal/pause', () => api.pauseGoal('s1', 'g1', 3, '先停一下'))
     expect(init.method).toBe('POST')
@@ -67,6 +97,8 @@ describe('FE-04 产品 API 客户端', () => {
       api.tasks({ goalId: 'g1', cursor: 'abc' }),
     )
     await capture('/task-views/s1', () => api.task('s1'))
+    const history = await capture('/tasks/a%20b%23%3F/history', () => api.taskHistory('a b#?'))
+    expect(history.cache).toBe('no-store')
     await capture('/sessions/s1/subagents', () => api.subagents('s1'))
     await capture('/sessions/s1/events?after_seq=7&limit=100', () =>
       api.events('s1', { afterSeq: 7, limit: 100 }),
@@ -74,6 +106,13 @@ describe('FE-04 产品 API 客户端', () => {
   })
 
   it('通知历史 / 确认 / 运行信息 / 作业 / 提醒', async () => {
+    const inbox = await capture('/notifications', () => api.notifications())
+    expect(inbox.cache).toBe('no-store')
+    for (const read of [true, false]) {
+      const feedback = await capture('/notifications/a%2Fb/feedback', () => api.markNotificationRead('a/b', read))
+      expect(feedback.method).toBe('POST')
+      expect(JSON.parse(String(feedback.body))).toEqual({ action: read ? 'mark_read' : 'mark_unread' })
+    }
     await capture('/notices/history?limit=50', () => api.noticesHistory({ limit: 50 }))
     const ack = await capture('/notices/ack', () => api.ackNotices(12))
     expect(JSON.parse(String(ack.body))).toEqual({ last_id: 12 })

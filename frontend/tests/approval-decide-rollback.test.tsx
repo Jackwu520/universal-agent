@@ -16,6 +16,8 @@ const apiMocks = vi.hoisted(() => ({
   deleteSession: vi.fn(),
   cancel: vi.fn(),
   approvals: vi.fn(),
+  approvalRecords: vi.fn(),
+  decideRecord: vi.fn(),
   decide: vi.fn(),
   questions: vi.fn(),
   answerQuestion: vi.fn(),
@@ -112,7 +114,7 @@ function emptyDetail(): SessionDetail {
       approvals_asked: 0,
       approvals_denied: 0,
       retries: 0,
-      usage: { input_tokens: 0, output_tokens: 0 },
+      usage: { input_tokens: 0, output_tokens: 0, cache_read_tokens: 0, cache_write_tokens: 0 },
     },
     todos: [],
     goal: null,
@@ -238,6 +240,195 @@ beforeEach(() => {
       return { ok: false, status: 404, statusText: 'Not Found', text: async () => '' }
     }),
   )
+})
+
+describe('T07 共享决定与精确重查', () => {
+  const item = approval({ id: 'apr_1', session_id: 's1', version: 7, status: 'pending',
+    requested_at: TS, server_now: TS, timeout_at: '2026-12-17T10:03:00.000Z',
+    risk: 'high', source_member: '本机助手', execution_root: '/repo', task_id: 't1' })
+
+  beforeEach(() => {
+    window.history.replaceState({}, '', '/?session=s1&permission=ask')
+    apiMocks.approvals.mockResolvedValue([item])
+  })
+
+  it('慢会话读取期间合并多个轮询，不因新 tick 丢弃待办或拒权', async () => {
+    const intervals = vi.spyOn(window, 'setInterval')
+    let first!: (rows: ApprovalRequest[]) => void
+    let reject!: (error: Error) => void
+    apiMocks.approvals.mockReturnValueOnce(new Promise(resolve => { first = resolve }))
+      .mockReturnValueOnce(new Promise((_, fail) => { reject = fail }))
+    try {
+      render(<App />)
+      await waitFor(() => expect(apiMocks.approvals).toHaveBeenCalledTimes(1))
+      const ticks = intervals.mock.calls.filter(([, delay]) => delay === 3000).map(([callback]) => callback)
+      expect(ticks.length).toBeGreaterThan(0)
+      const tick = () => { for (const fn of ticks) if (typeof fn === 'function') fn() }
+      await act(async () => { tick(); tick() })
+      expect(apiMocks.approvals).toHaveBeenCalledTimes(1)
+      await act(async () => first([item]))
+      expect(await screen.findByText('/repo', { selector: 'code' })).toBeInTheDocument()
+      await act(async () => { tick(); tick(); tick() })
+      expect(apiMocks.approvals).toHaveBeenCalledTimes(2)
+      await act(async () => reject(new ApiError(403, '不可见')))
+      expect(screen.queryByRole('dialog')).toBeNull()
+      expect(apiMocks.decideRecord).not.toHaveBeenCalled()
+    } finally {
+      intervals.mockRestore()
+    }
+  })
+
+  it('审批中心失权撤销会话旧快照，拒绝前发起的迟到轮询也不能重新打开', async () => {
+    let stale!: (rows: ApprovalRequest[]) => void
+    apiMocks.approvals.mockResolvedValueOnce([item]).mockReturnValueOnce(new Promise(resolve => { stale = resolve }))
+    apiMocks.approvalRecords.mockRejectedValueOnce(new ApiError(403, '受限'))
+    render(<App />)
+    const browse = await screen.findByText('查看全部审批')
+    act(() => streamMocks.streamNotices.mock.calls[0][0].onFrame({
+      type: 'task/approval-requested', data: { session_id: 's1', tool_call_id: 'call_1' },
+    }))
+    await waitFor(() => expect(apiMocks.approvals).toHaveBeenCalledTimes(2))
+    fireEvent.click(browse)
+    await screen.findByText(/此入口需要本机管理权限/)
+    fireEvent.click(within(screen.getByRole('dialog')).getByText('关闭'))
+    await act(async () => stale([item]))
+    expect(screen.queryByRole('dialog')).toBeNull()
+    expect(screen.queryByText('本机助手')).toBeNull()
+    expect(apiMocks.decideRecord).not.toHaveBeenCalled()
+  })
+
+  it('关闭审批中心不能屏蔽已经发出的读取返回的 403', async () => {
+    let reject!: (error: Error) => void
+    apiMocks.approvalRecords.mockReturnValueOnce(new Promise((_, fail) => { reject = fail }))
+    render(<App />)
+    fireEvent.click(await screen.findByText('查看全部审批'))
+    await waitFor(() => expect(apiMocks.approvalRecords).toHaveBeenCalledTimes(1))
+    fireEvent.click(within(screen.getByRole('dialog')).getByText('关闭'))
+    expect(screen.getByText('本机助手')).toBeInTheDocument()
+    await act(async () => reject(new ApiError(403, '已失权')))
+    expect(screen.queryByRole('dialog')).toBeNull()
+    expect(screen.queryByText('本机助手')).toBeNull()
+    expect(apiMocks.decideRecord).not.toHaveBeenCalled()
+  })
+
+  it('精确核对对象不再可见时撤掉两处参数且不允许旧协议同号重发', async () => {
+    apiMocks.decideRecord.mockRejectedValueOnce(new ApiError(0, '丢包'))
+    apiMocks.approvalRecords.mockRejectedValueOnce(new ApiError(404, '不可见')).mockResolvedValue([item])
+    render(<App />)
+    fireEvent.click(await screen.findByText('允许'))
+    await screen.findByText(/尚未确认 apr_1/)
+    expect(screen.queryByRole('dialog')).toBeNull()
+    apiMocks.approvals.mockResolvedValue([approval({ id: 'apr_1' })])
+    act(() => streamMocks.streamNotices.mock.calls[0][0].onFrame({
+      type: 'task/approval-requested', data: { session_id: 's1', tool_call_id: 'call_1' },
+    }))
+    await waitFor(() => expect(apiMocks.approvals).toHaveBeenCalledTimes(2))
+    fireEvent.click(screen.getByRole('button', { name: '审批中心' }))
+    await screen.findByText('当前没有待审批请求。')
+    expect(screen.getByText('重新核对')).toBeEnabled()
+    expect(screen.queryByText('本机助手')).toBeNull()
+    expect(apiMocks.decideRecord).toHaveBeenCalledTimes(1)
+    expect(apiMocks.decide).not.toHaveBeenCalled()
+  })
+
+  it('旧协议主键错号不升级；回查悬挂和失败都不能补写，唯一原对象确认后可人工决定', async () => {
+    const legacy = approval({ id: 'legacy' })
+    let reject!: (error: Error) => void
+    apiMocks.approvals.mockResolvedValueOnce([legacy])
+      .mockReturnValueOnce(new Promise((_, fail) => { reject = fail })).mockResolvedValue([legacy])
+    apiMocks.decide.mockResolvedValueOnce({ resolved: true, approval_id: 'other' }).mockResolvedValueOnce({ resolved: true })
+    render(<App />)
+    fireEvent.click(await screen.findByText('本会话全部允许'))
+    await screen.findByText(/正在核对审批结果/)
+    expect(screen.getByText('允许')).toBeDisabled()
+    await act(async () => reject(new ApiError(503, '不可用')))
+    expect(screen.getByText('拒绝')).toBeDisabled()
+    expectAskPermission()
+    fireEvent.click(screen.getByText('重新核对'))
+    await waitFor(() => expect(screen.getByText('拒绝')).toBeEnabled())
+    expect(apiMocks.decide).toHaveBeenCalledTimes(1)
+    fireEvent.click(screen.getByText('拒绝'))
+    await waitFor(() => expect(screen.queryByRole('dialog')).toBeNull())
+    expect(apiMocks.decide).toHaveBeenNthCalledWith(2, 's1', 'legacy', false, undefined)
+    expectAskPermission()
+  })
+
+  it('旧协议过期项直接退队，展示中到期时也不等待下一轮 GET', async () => {
+    apiMocks.approvals.mockImplementationOnce(async () => [
+      approval({ id: 'old', reason: '已经失效', timeout_at: new Date(Date.now() - 1000).toISOString() }),
+      approval({ id: 'soon', reason: '马上过期', timeout_at: new Date(Date.now() + 400).toISOString() }),
+      approval({ id: 'next', reason: '下一项' }),
+    ]).mockReturnValue(new Promise(() => undefined))
+    render(<App />)
+    await screen.findByText('马上过期')
+    expect(screen.queryByText('已经失效')).toBeNull()
+    act(() => streamMocks.streamNotices.mock.calls[0][0].onFrame({
+      type: 'task/approval-requested', data: { session_id: 's1', tool_call_id: 'call_1' },
+    }))
+    await waitFor(() => expect(apiMocks.approvals).toHaveBeenCalledTimes(2))
+    await screen.findByText('下一项')
+    expect(screen.getByText('允许')).toBeEnabled()
+    expect(apiMocks.decide).not.toHaveBeenCalled()
+  })
+
+  it('当前会话和中心同一记录共享在途锁，自动档不代为决定', async () => {
+    window.history.replaceState({}, '', '/?session=s1&permission=allow')
+    let finish!: (value: unknown) => void
+    apiMocks.decideRecord.mockReturnValue(new Promise(resolve => { finish = resolve }))
+    apiMocks.approvalRecords.mockResolvedValue([item])
+    render(<App />)
+    const dialog = within(await screen.findByRole('dialog'))
+    expect(apiMocks.decideRecord).not.toHaveBeenCalled()
+    const allow = dialog.getByText('允许')
+    fireEvent.click(allow)
+    fireEvent.click(allow)
+    fireEvent.click(dialog.getByText('查看全部审批'))
+    fireEvent.click(await screen.findByRole('button', { name: /本机助手/ }))
+    expect(screen.getByText('允许')).toBeDisabled()
+    expect(screen.getByText('拒绝')).toBeDisabled()
+    fireEvent.click(screen.getByText('拒绝'))
+    await act(async () => finish({ resolved: true, approval_id: 'apr_1' }))
+    await screen.findByText(/服务器已记录：已批准/)
+    expect(apiMocks.decideRecord).toHaveBeenCalledTimes(1)
+    expect(apiMocks.decideRecord).toHaveBeenCalledWith('apr_1', 7, true)
+    expect(apiMocks.decide).not.toHaveBeenCalled()
+  })
+
+  it.each([new ApiError(409, '已处理'), new ApiError(200, '不是 JSON'), new ApiError(0, '丢包'),
+    { resolved: true, approval_id: 'wrong' }, { resolved: false, approval_id: 'apr_1' },
+  ])('非同号成功回执只查原记录，呈现另一端的真实决定，权限不提升 %o', async response => {
+    if (response instanceof Error) apiMocks.decideRecord.mockRejectedValueOnce(response)
+    else apiMocks.decideRecord.mockResolvedValueOnce(response)
+    apiMocks.approvalRecords.mockResolvedValue([{ ...item, status: 'rejected' }])
+    render(<App />)
+    fireEvent.click(await screen.findByText('本会话全部允许'))
+    expect(await screen.findByText(/回查结果：已拒绝/)).toBeInTheDocument()
+    expect(screen.queryByRole('dialog')).toBeNull()
+    expect(apiMocks.approvalRecords).toHaveBeenCalledWith('apr_1')
+    expect(apiMocks.decideRecord).toHaveBeenCalledTimes(1)
+    expect(apiMocks.decide).not.toHaveBeenCalled()
+    expectAskPermission()
+  })
+
+  it.each([[], [{ ...item, version: 8 }], [{ ...item, id: 'apr_2' }], [{ ...item, session_id: 's2' }],
+    [{ ...item, server_now: item.timeout_at }], [item, item],
+  ].map(rows => ({ rows })))('回查歧义时锁定，仅同号同版本仍有效才可再次人工决定 $rows', async ({ rows }) => {
+    apiMocks.decideRecord.mockRejectedValueOnce(new ApiError(0, '超时')).mockResolvedValueOnce({ resolved: true, approval_id: 'apr_1' })
+    apiMocks.approvalRecords.mockResolvedValueOnce(rows).mockResolvedValueOnce([item])
+    render(<App />)
+    fireEvent.click(await screen.findByText('允许'))
+    const retry = await screen.findByText('重新核对')
+    expect(screen.getByText('允许')).toBeDisabled()
+    expect(screen.getByText('拒绝')).toBeDisabled()
+    fireEvent.click(retry)
+    await screen.findByText(/仍待审批，请重新核对后手动决定/)
+    expect(apiMocks.decideRecord).toHaveBeenCalledTimes(1)
+    expect(apiMocks.approvalRecords.mock.calls).toEqual([['apr_1'], ['apr_1']])
+    fireEvent.click(screen.getByText('拒绝'))
+    await screen.findByText(/服务器已记录：已拒绝/)
+    expect(apiMocks.decideRecord).toHaveBeenNthCalledWith(2, 'apr_1', 7, false)
+    expectAskPermission()
+  })
 })
 
 describe('B4 审批 decide 失败恢复、权威重查与防重复（12-03）', () => {

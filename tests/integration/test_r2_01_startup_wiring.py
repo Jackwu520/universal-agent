@@ -16,6 +16,7 @@ import asyncio
 from collections.abc import Callable
 from pathlib import Path
 
+import pytest
 from fastapi.testclient import TestClient
 
 from fakes.fake_llm import FakeLlm
@@ -251,3 +252,145 @@ def test_r201_t07_repeated_lifespan_cycles_do_not_duplicate_driver_or_sink(
     assert notifications is not None
     sink = notifications._notify_state_sink
     assert callable(sink)
+
+
+@pytest.mark.parametrize("failed_phase", ["settlements", "notifications"])
+async def test_startup_recovery_retries_after_failure_without_blocking_scan(
+    tmp_path: Path, monkeypatch: pytest.MonkeyPatch, failed_phase: str
+) -> None:
+    runtime = await _runtime(tmp_path)
+    try:
+        runtime.unified_tasks.create(
+            TASK_ID, "恢复重试", "失败后补通知", workspace=str(tmp_path), session_id="recovery"
+        )
+        runtime.unified_tasks.complete(TASK_ID, TaskVerification(verified=True, reason="done"))
+        runtime.unified_tasks.set_notify_state(TASK_ID, "pending", reason="crash window")
+        driver = PersistentTaskDriver(runtime, RuntimeTaskHost(runtime), poll_interval_s=0.02)
+        calls = {"settlements": 0, "notifications": 0, "sweep": 0}
+        scan_recovery_counts: list[tuple[int, int]] = []
+        recover_settlements = driver._recover_terminal_settlements
+        recover_notifications = driver._recover_task_notifications
+        sweep_once = driver.sweep_once
+
+        async def settlements() -> dict[str, int]:
+            calls["settlements"] += 1
+            if failed_phase == "settlements" and calls["settlements"] == 1:
+                raise OSError("transient settlement failure")
+            return await recover_settlements()
+
+        async def notifications() -> dict[str, int]:
+            calls["notifications"] += 1
+            if failed_phase == "notifications" and calls["notifications"] == 1:
+                raise OSError("transient notification failure")
+            return await recover_notifications()
+
+        async def sweep() -> list[str]:
+            calls["sweep"] += 1
+            # Assert this outside the background loop, which deliberately catches exceptions.
+            scan_recovery_counts.append((calls["settlements"], calls["notifications"]))
+            return await sweep_once()
+
+        monkeypatch.setattr(driver, "_recover_terminal_settlements", settlements)
+        monkeypatch.setattr(driver, "_recover_task_notifications", notifications)
+        monkeypatch.setattr(driver, "sweep_once", sweep)
+        driver.start()
+        try:
+            await _wait_until(
+                lambda: calls[failed_phase] >= 2 and driver._notify_recovered,
+                what="successful recovery after transient failure",
+                limit_s=1,
+            )
+            assert calls["sweep"] >= 1
+            assert scan_recovery_counts[0] == (1, 1)
+            counts_after_recovery = (calls["settlements"], calls["notifications"])
+            await _wait_until(lambda: calls["sweep"] >= 4, what="normal scans continue")
+            assert (calls["settlements"], calls["notifications"]) == counts_after_recovery
+            notices = runtime.notifications.list_for_task(TASK_ID)
+            assert [item.type for item in notices] == [NoticeType.TASK_COMPLETED]
+            assert runtime.unified_tasks.get(TASK_ID).notify_state != "pending"
+        finally:
+            await driver.stop()
+        assert not _loop_tasks()
+    finally:
+        await runtime.close()
+
+
+@pytest.mark.parametrize("legacy_pending", [False, True], ids=["marker", "legacy"])
+@pytest.mark.parametrize("failed_phase", ["permissions", "clear_marker"])
+async def test_startup_recovery_retries_real_settlement_failure_without_blocking_scan(
+    tmp_path: Path,
+    monkeypatch: pytest.MonkeyPatch,
+    legacy_pending: bool,
+    failed_phase: str,
+) -> None:
+    """Real recovery may return normally with pending work; do not latch success."""
+    runtime = await _runtime(tmp_path)
+    first_scan = asyncio.Event()
+    release_scan = asyncio.Event()
+    try:
+        tasks = runtime.unified_tasks
+        tasks.create(TASK_ID, "结算恢复", "真实下层首次失败", workspace=str(tmp_path))
+        tasks.complete(TASK_ID, TaskVerification(verified=True, reason="done"))
+        tasks.set_notify_state(TASK_ID, "pending", reason="crash window")
+        if legacy_pending:
+            tasks.set_settlement_pending(TASK_ID, False, reason="legacy record fixture")
+        approvals = runtime.approvals
+        assert approvals is not None
+        settle = approvals.cancel_for_task_settlement
+        set_pending = tasks.set_settlement_pending
+        calls = {"permissions": 0, "clear_marker": 0, "sweep": 0}
+
+        async def settle_with_failure(*args: object, **kwargs: object) -> object:
+            calls["permissions"] += 1
+            if failed_phase == "permissions" and calls["permissions"] == 1:
+                raise OSError("transient permission settlement failure")
+            return await settle(*args, **kwargs)
+
+        def set_pending_with_failure(task_id: str, pending: bool, **kwargs: object) -> object:
+            if not pending:
+                calls["clear_marker"] += 1
+                if failed_phase == "clear_marker" and calls["clear_marker"] == 1:
+                    raise OSError("transient marker persistence failure")
+            return set_pending(task_id, pending, **kwargs)
+
+        monkeypatch.setattr(approvals, "cancel_for_task_settlement", settle_with_failure)
+        monkeypatch.setattr(tasks, "set_settlement_pending", set_pending_with_failure)
+        driver = PersistentTaskDriver(runtime, RuntimeTaskHost(runtime), poll_interval_s=0.02)
+        sweep_once = driver.sweep_once
+
+        async def sweep() -> list[str]:
+            calls["sweep"] += 1
+            if calls["sweep"] == 1:
+                first_scan.set()
+                await release_scan.wait()
+            return await sweep_once()
+
+        monkeypatch.setattr(driver, "sweep_once", sweep)
+        driver.start()
+        try:
+            await asyncio.wait_for(first_scan.wait(), timeout=1)
+            # Assert outside the catch-all recovery loop, at a deterministic barrier.
+            assert not driver._notify_recovered
+            assert tasks.get(TASK_ID).settlement_pending
+            assert tasks.get(TASK_ID).status.value == "completed"
+            assert len(runtime.notifications.list_for_task(TASK_ID)) == 1
+            release_scan.set()
+            await _wait_until(
+                lambda: driver._notify_recovered and not tasks.get(TASK_ID).settlement_pending,
+                what="real pending settlement recovered without restarting driver",
+                limit_s=1,
+            )
+            assert calls["permissions"] == 2
+            settled_counts = (calls["permissions"], calls["clear_marker"])
+            await _wait_until(lambda: calls["sweep"] >= 4, what="normal scans continue")
+            assert (calls["permissions"], calls["clear_marker"]) == settled_counts
+            assert [notice.type for notice in runtime.notifications.list_for_task(TASK_ID)] == [
+                NoticeType.TASK_COMPLETED
+            ]
+            assert tasks.get(TASK_ID).status.value == "completed"
+        finally:
+            release_scan.set()
+            await driver.stop()
+        assert not _loop_tasks()
+    finally:
+        await runtime.close()

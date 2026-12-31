@@ -29,6 +29,8 @@ _SHORT_MAX = 240
 _MAX_STEPS = 64
 _MAX_HISTORY = 200
 _ACCEPTANCE_MAX = 20
+DEFAULT_TASK_ROUNDS = 20
+MAX_ROUND_INCREMENT = 10_000
 
 
 class UnifiedTaskStatus(StrEnum):
@@ -41,6 +43,22 @@ class UnifiedTaskStatus(StrEnum):
     COMPLETED = "completed"
     CANCELLED = "cancelled"
     ARCHIVED = "archived"
+
+
+class TaskOperationMode(StrEnum):
+    """持久的任务操作上限；不是系统授权，任何档位都不能跳过审批。"""
+
+    READ_ONLY = "read_only"
+    LIMITED_EDIT = "limited_edit"
+    CONTROLLED_EXECUTION = "controlled_execution"
+
+
+def narrow_task_operation(
+    base: TaskOperationMode, requested: TaskOperationMode
+) -> TaskOperationMode:
+    """父子任务只取更窄的上限；非法值不得静默回落到宽权限。"""
+    order = tuple(TaskOperationMode)
+    return order[min(order.index(base), order.index(requested))]
 
 
 class TaskCategory(StrEnum):
@@ -201,6 +219,23 @@ class TaskLinks(BaseModel):
     proactive_claim_id: str | None = None
 
 
+class TaskRoundBudget(BaseModel, frozen=True, extra="forbid"):
+    """正式任务的持久派发额度，不是会话轮号、自主配置或单轮工具步数。"""
+
+    limit: int = Field(strict=True, ge=1, le=2**31 - 1)
+    used: int = Field(strict=True, ge=0)
+
+    @model_validator(mode="after")
+    def _check_usage(self) -> TaskRoundBudget:
+        if self.used > self.limit:
+            raise ValueError("task round usage exceeds limit")
+        return self
+
+    @property
+    def exhausted(self) -> bool:
+        return self.used >= self.limit
+
+
 class AutonomyConfig(BaseModel):
     """自主任务配置。默认关闭；候选意图不能自动获得执行权限。"""
 
@@ -255,10 +290,18 @@ class UnifiedTask(BaseModel):
     source: TaskSource = TaskSource.USER
     status: UnifiedTaskStatus = UnifiedTaskStatus.PENDING
     priority: int = Field(default=50, ge=0, le=100)
+    # 仅创建时由可信入口设定；旧记录缺键按最小权限恢复，损坏值由模型校验拒绝。
+    operation_mode: TaskOperationMode = TaskOperationMode.READ_ONLY
     brief: TaskBrief
     plan: ExecutionPlan = Field(default_factory=ExecutionPlan)
     links: TaskLinks = Field(default_factory=TaskLinks)
     autonomy: AutonomyConfig = Field(default_factory=AutonomyConfig)
+    # 旧记录从启用预算起计量；缺整个对象才初始化，损坏的用量不能静默清零。
+    round_budget: TaskRoundBudget = Field(
+        default_factory=lambda: TaskRoundBudget(limit=DEFAULT_TASK_ROUNDS, used=0)
+    )
+    # run_state 可能被审批、子任务等中途修改，不能用作“预占后本轮已结算”的证明。
+    dispatch_pending: bool = Field(default=False, strict=True)
     progress: float = Field(default=0.0, ge=0.0, le=1.0)
     stage_results: tuple[str, ...] = ()
     failures: tuple[str, ...] = ()
@@ -377,10 +420,6 @@ class UnifiedTaskService(Protocol):
     ) -> TaskVerification: ...
 
     def set_run_state(self, task_id: str, state: str, *, reason: str = "") -> UnifiedTask: ...
-
-    def record_dispatch(
-        self, task_id: str, action: str, *, event_seq: int | None = None
-    ) -> None: ...
 
     def dispatch_watermark(self, task_id: str, action_prefix: str) -> int | None: ...
 

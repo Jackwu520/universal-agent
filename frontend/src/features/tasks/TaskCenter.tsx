@@ -2,25 +2,48 @@ import { useCallback, useEffect, useMemo, useRef, useState, type ReactNode } fro
 
 import { ApiError, api, errorText } from '../../core/api/client'
 import { conditionText, verificationSourceLabel } from '../../core/state/goal'
-import type { SessionMeta, TaskAggregateItem } from '../../core/contracts/types'
+import type { SessionMeta, TaskAggregateItem, TaskExecutionTrace } from '../../core/contracts/types'
 import { Icon } from '../../shared/Icon'
 import {
+  TASK_STATUS_LABEL,
+  TASK_OPERATION_LABEL,
   TASK_STATUS_TONE,
   confirmConflictMessage,
+  matchesFilter,
   taskBucket,
+  taskRounds,
   type TaskBucket,
+  type TaskFilter,
+  type TaskUiStatus,
   taskTitle,
   type TaskView,
 } from './taskModel'
-import { loadTaskDetail, loadTaskOverview, loadTaskPage, mergeTaskViews } from './taskService'
+import {
+  detailOutdated,
+  discardTrace,
+  extendRoundBudget,
+  loadTaskDetail,
+  loadTaskOverview,
+  loadTaskPage,
+  receiveDetail,
+  receivePage,
+  verifyTaskOperationReceipt,
+  taskScopeKey,
+  taskSummary,
+  type TaskReads,
+} from './taskService'
+import { ExecutionTrace, TaskHistory } from './TaskHistory'
+import { TaskCreateDialog } from './TaskCreateDialog'
 
 interface TaskCenterProps {
   headerActions?: ReactNode
   initialTaskId?: string
+  focusVisit?: number
   sessions: SessionMeta[]
   currentId: string | null
   /** 在任务详情里点「打开会话」：切回对话视图并选中该会话。 */
   onOpenSession: (id: string) => void
+  onOpenApprovals?: () => void
   /** 任务状态发生变化（停止/人工确认/控制）后让外层刷新会话列表与当前会话。 */
   onChanged: () => void
   /** 外层递增此值触发重新扫描。 */
@@ -35,11 +58,17 @@ const FILTERS: Array<{ key: 'all' | 'attention' | 'active' | 'done'; label: stri
 ]
 
 const PAGE_SIZE = 50
+const STATUS_FILTERS: TaskUiStatus[] = [
+  'running', 'waiting_approval', 'failed', 'interrupted', 'cancelled', 'verified',
+  'unverified', 'waiting_input', 'waiting_child', 'queued', 'paused', 'blocked',
+  'exhausted', 'archived', 'unknown',
+]
+const EMPTY_TASKS: TaskView[] = []
 
 /** 收件箱分组标题（与状态胶囊文案区分，避免同一状态词在列表里重复出现）。 */
 const TASK_BUCKET_TITLE: Record<TaskBucket, string> = {
   attention: '需要你决定',
-  active: '正在运行',
+  active: '进行中的任务',
   done: '已结束',
 }
 
@@ -50,155 +79,189 @@ type GoalAction =
   | 'clear'
   | 'reverify'
   | 'archive'
-  | 'verify'
 type CancelScope = 'turn' | 'driver'
-
-function matchesFilter(task: TaskView, filter: (typeof FILTERS)[number]['key']): boolean {
-  return filter === 'all' || taskBucket(task) === filter
-}
 
 const GOAL_ACTION_TEXT: Record<GoalAction, string> = {
   pause: '已暂停任务（后端相位已更新）',
-  resume: '已恢复任务（后端会继续驱动）',
-  cancel: '已取消任务（后端驱动已停止）',
+  resume: '已恢复任务，执行状态以最新记录为准',
+  cancel: '已取消任务，已发生的操作不会回滚',
   clear: '已清除目标（旧会话）',
   reverify: '已提交系统重新核验（由后端权威核验器重算）',
   archive: '已归档任务',
-  verify: '已写入人工核验结论（用户人工确认，非系统重新核验）',
 }
 
 export function TaskCenter({
   headerActions,
   initialTaskId,
+  focusVisit,
   sessions,
   currentId,
   onOpenSession,
+  onOpenApprovals,
   onChanged,
   refreshToken,
 }: TaskCenterProps) {
-  const [tasks, setTasks] = useState<TaskView[]>([])
+  const [reads, setReads] = useState<TaskReads>(
+    () => ({ checks: new Map(), windowSize: PAGE_SIZE }),
+  )
+  const { overview, snapshot, checks, windowSize } = reads
+  const { tasks = EMPTY_TASKS, partial, truncated, scanned, nextCursor, source } = overview ?? {}
   const [loading, setLoading] = useState(true)
   const [error, setError] = useState<string | null>(null)
-  const [notice, setNotice] = useState<string | null>(null)
-  const [partial, setPartial] = useState(false)
-  const [source, setSource] = useState<'api' | 'legacy'>('api')
-  const [truncated, setTruncated] = useState(false)
-  const [scanned, setScanned] = useState(0)
-  const [nextCursor, setNextCursor] = useState<string | null>(null)
+  const [actionError, setActionError] = useState<string | null>(null)
+  const [notice, setNotice] = useState<{ taskId: string; title: string; message: string } | null>(null)
   const [loadingMore, setLoadingMore] = useState(false)
-  const [filter, setFilter] = useState<(typeof FILTERS)[number]['key']>('all')
-  const [selectedId, setSelectedId] = useState<string | null>(initialTaskId ?? null)
-  const [detail, setDetail] = useState<TaskView | null>(null)
-  const [detailError, setDetailError] = useState<string | null>(null)
-  const [subagents, setSubagents] = useState<TaskAggregateItem[]>([])
-  const [note, setNote] = useState('')
+  const [filter, setFilter] = useState<TaskFilter>('all')
+  const visible = useMemo(() => tasks.filter(task => matchesFilter(task, filter)), [tasks, filter])
+  // 每次通知定位覆盖上次手选，但不重挂整个任务中心，避免重复点击丢草稿和在途锁。
+  const [picked, setPicked] = useState<{ id: string; visit?: number; direct?: boolean }>()
+  const manual = picked && picked.visit === focusVisit ? picked : null
+  const focusId = manual ? (manual.direct ? manual.id : null) : initialTaskId
+  const focused = !!focusId
+  const selectedId = focusId ?? visible.find(task => task.taskId === manual?.id)?.taskId
+    ?? visible.find(task => task.sessionId === currentId)?.taskId ?? visible[0]?.taskId ?? null
+  const current = snapshot?.view.taskId === selectedId ? snapshot.view : null
+  const stale = !!current && detailOutdated(current, taskSummary(reads, current.taskId))
+  const detail = stale ? null : current
+  const detailError = selectedId ? checks.get(selectedId) : undefined
+  const [draft, setDraft] = useState<{ taskId: string; scope: string; text: string }>()
+  const note = detail && draft?.scope === taskScopeKey(detail) ? draft.text : ''
   const [busy, setBusy] = useState(false)
   const abortRef = useRef<AbortController | null>(null)
+  const sequence = useRef(0)
+  const requests = useRef(new Map<string, symbol>())
+  const selected = useRef<string | null>(selectedId)
+  const clearOnDenied = useCallback((err: unknown) => {
+    if (!(err instanceof ApiError) || ![401, 403].includes(err.status)) return
+    requests.current.clear()
+    setDraft(undefined)
+    setReads(previous => ({ checks: previous.checks, windowSize: PAGE_SIZE }))
+  }, [])
 
-  const reload = useCallback(async () => {
+  const reload = useCallback(async (poll = false) => {
+    if (poll && (abortRef.current || windowSize > 200)) return
+    const order = ++sequence.current
     const controller = new AbortController()
     abortRef.current?.abort()
     abortRef.current = controller
-    setLoading(true)
+    setLoadingMore(false)
+    if (!poll) setLoading(true)
     try {
-      const overview = await loadTaskOverview(sessions, {
+      const result = await loadTaskOverview(sessions, {
         signal: controller.signal,
-        limit: PAGE_SIZE,
+        limit: windowSize,
       })
       if (controller.signal.aborted) return
-      setTasks(overview.tasks)
-      setPartial(overview.partial)
-      setSource(overview.source)
-      setTruncated(overview.truncated)
-      setScanned(overview.scanned)
-      setNextCursor(overview.nextCursor)
+      setReads(prev => receivePage(prev, result, order, windowSize))
       setError(null)
     } catch (err) {
       if (controller.signal.aborted) return
-      setError(errorText(err))
+      clearOnDenied(err)
+      setError(`任务列表刷新失败：${errorText(err)}`)
     } finally {
-      if (!controller.signal.aborted) setLoading(false)
+      if (abortRef.current === controller) {
+        abortRef.current = null
+        setLoading(false)
+      }
     }
-  }, [sessions])
+  }, [sessions, windowSize, clearOnDenied])
 
+  // 扩展已读窗口本身不应再发一次首屏请求。
+  const reloadRef = useRef(reload)
+  useEffect(() => { reloadRef.current = reload }, [reload])
   useEffect(() => {
-    void reload()
+    void reloadRef.current()
     return () => abortRef.current?.abort()
-  }, [reload, refreshToken])
+  }, [sessions, refreshToken])
 
   // 「加载更多」：请求/映射/去重合并统一收口在 taskService，组件只维护加载状态。
   const loadMore = useCallback(async () => {
-    if (!nextCursor || loadingMore) return
+    if (!nextCursor || abortRef.current) return
+    const order = ++sequence.current
+    const controller = new AbortController()
+    abortRef.current = controller
     setLoadingMore(true)
     try {
-      const page = await loadTaskPage(nextCursor, PAGE_SIZE)
-      setTasks((prev) => mergeTaskViews(prev, page.tasks))
-      setNextCursor(page.nextCursor)
-      setTruncated(page.truncated)
+      const page = await loadTaskPage(nextCursor, PAGE_SIZE, controller.signal)
+      if (controller.signal.aborted) return
+      setReads(prev => receivePage(prev, page, order, windowSize + PAGE_SIZE, true))
+      setError(null)
     } catch (err) {
-      setError(errorText(err))
+      if (controller.signal.aborted) return
+      clearOnDenied(err)
+      setError(`后续任务读取失败，可重试加载：${errorText(err)}`)
     } finally {
-      setLoadingMore(false)
+      if (abortRef.current === controller) {
+        abortRef.current = null
+        setLoadingMore(false)
+      }
     }
-  }, [loadingMore, nextCursor])
-
-  // 选中的任务跟随最新列表刷新；选中 task_id 失效时回落到第一个。
-  useEffect(() => {
-    const target =
-      tasks.find((item) => item.taskId === selectedId) ??
-      tasks.find((item) => item.sessionId === currentId) ??
-      tasks[0] ??
-      null
-    if (!target) {
-      setDetail(null)
-      return
-    }
-    if (target.taskId !== selectedId) setSelectedId(target.taskId)
-    // 列表轮询刷新时不要用聚合项覆盖完整详情（会丢失 acceptance / todo / 恢复诊断）。
-    setDetail((prev) => (prev && prev.taskId === target.taskId ? prev : target))
-  }, [tasks, selectedId, currentId])
+  }, [nextCursor, windowSize, clearOnDenied])
 
   // 详情 + 子代理一次读取（聚合记录不再重复请求；子代理失败不影响详情）。
-  const detailRequest = useRef(0)
   const refreshDetail = useCallback(async (taskId: string) => {
-    const request = ++detailRequest.current
+    // 只允许同一任务的更新请求替代之前的核对。切到 B 不能让 A 的拒绝失效。
+    const pending = requests.current
+    const request = Symbol(taskId)
+    const order = ++sequence.current
+    pending.set(taskId, request)
+    setReads(prev => ({ ...prev, checks: new Map(prev.checks).set(taskId, prev.checks.get(taskId) ?? null) }))
     try {
-      const { view, subagents: subs } = await loadTaskDetail(taskId)
-      if (request !== detailRequest.current) return
-      setDetail(view)
-      setSubagents(subs)
-      setDetailError(null)
+      const bundle = await loadTaskDetail(taskId, AbortSignal.timeout(15000))
+      if (pending.get(taskId) !== request) return
+      const isSelected = selected.current === taskId
+      setReads(prev => receiveDetail(prev, bundle, order, isSelected))
     } catch (err) {
-      if (request === detailRequest.current) setDetailError(errorText(err))
+      if (pending.get(taskId) !== request) return
+      // 权限拒绝、对象丢失与错号必须清空；临时故障仅锁住操作，保留已载入的编辑草稿。
+      const denied = err instanceof ApiError && [401, 403, 404, 409].includes(err.status)
+      if (denied) setDraft(prev => prev?.taskId === taskId ? undefined : prev)
+      setReads(prev => {
+        const offPage = new Map(prev.offPage)
+        if (denied) offPage.delete(taskId)
+        return {
+          ...prev,
+          offPage,
+          snapshot: denied && prev.snapshot?.view.taskId === taskId ? undefined : discardTrace(prev.snapshot, taskId),
+          checks: new Map(prev.checks).set(taskId, errorText(err) || '任务详情暂时无法读取。'),
+        }
+      })
+    } finally {
+      if (pending.get(taskId) === request) pending.delete(taskId)
     }
   }, [])
 
   // 选中任务后总是拉一次完整详情（聚合列表没有 acceptance / todo / 恢复诊断细节）。
   useEffect(() => {
+    selected.current = selectedId
+    setReads(prev => {
+      const old = prev.snapshot?.view.taskId
+      return old && old !== selectedId && prev.snapshot?.executionTrace
+        ? { ...prev, snapshot: discardTrace(prev.snapshot, old) } : prev
+    })
     if (!selectedId) return
     void refreshDetail(selectedId)
-  }, [selectedId, refreshDetail, refreshToken])
+    return () => { selected.current = null }
+  }, [selectedId, refreshDetail, refreshToken, focusVisit])
+
+  // 新版摘要先到时，旧详情不能继续写；失败后保留重试入口，不循环读。
+  useEffect(() => {
+    if (stale && selectedId && !checks.has(selectedId) && !requests.current.has(selectedId)) {
+      void refreshDetail(selectedId)
+    }
+  }, [stale, selectedId, checks, refreshDetail])
 
   // 轻量轮询：任务列表与当前详情一起同步后端状态（8 秒，页面隐藏时停）。
   useEffect(() => {
     const timer = window.setInterval(() => {
       if (document.visibilityState !== 'visible') return
-      void reload()
-      if (selectedId) void refreshDetail(selectedId)
+      void reload(true)
+      if (selectedId && !requests.current.has(selectedId)) void refreshDetail(selectedId)
     }, 8000)
     return () => window.clearInterval(timer)
   }, [reload, refreshDetail, selectedId])
 
-  const visible = useMemo(
-    () => tasks.filter((task) => matchesFilter(task, filter)),
-    [tasks, filter],
-  )
-
-  const counts = useMemo(() => {
-    const map: Record<string, number> = {}
-    for (const task of tasks) map[task.status] = (map[task.status] ?? 0) + 1
-    return map
-  }, [tasks])
+  const countFor = (key: TaskFilter) => tasks.filter(task => matchesFilter(task, key)).length
 
   // 收件箱式分组：需要你决定 / 正在运行 / 已结束。分组口径与筛选 chip 完全一致。
   const bucketCounts = useMemo(
@@ -214,11 +277,11 @@ export function TaskCenter({
     [tasks],
   )
   const groups = useMemo(() => {
-    const order: TaskBucket[] = filter === 'all' ? ['attention', 'active', 'done'] : [filter]
+    const order: TaskBucket[] = ['attention', 'active', 'done']
     return order
-      .map((key) => ({ key, items: visible.filter((task) => matchesFilter(task, key)) }))
+      .map((key) => ({ key, items: visible.filter((task) => taskBucket(task) === key) }))
       .filter((group) => group.items.length > 0)
-  }, [filter, visible])
+  }, [visible])
 
   /**
    * 任务控制统一执行器（R19）：统一忙碌态、操作前反馈清理、成功提示、409 版本/提案冲突
@@ -232,62 +295,75 @@ export function TaskCenter({
       { clearNote = false }: { clearNote?: boolean } = {},
     ) => {
       const taskId = task.taskId
-      const refreshAfterAction = async () => {
-        await reload()
-        await refreshDetail(taskId)
+      if (busy || checks.has(taskId) || requests.current.has(taskId) || (stale && taskId === selectedId)) return
+      // 保留回执来源，不能在随后通知重绑时把 A 的成功提示贴给 B。
+      const describe = (message: string) => ({ taskId, title: taskTitle(task), message })
+      const refreshAfterAction = async (verifyTarget = false) => {
+        // 回执不明时，核对原任务不依赖列表是否返回、用户是否已切走或筛选为空。
+        void reloadRef.current()
+        if (selected.current === taskId || verifyTarget) {
+          await refreshDetail(taskId)
+        } else {
+          // 非选中快捷写不夺焦点。任何写前发起的读取作废，直到用户单读核对才再开放。
+          requests.current.delete(taskId)
+          setReads(prev => ({
+            ...prev,
+            checks: new Map(prev.checks).set(taskId, '操作已提交，请打开任务核对最新状态。'),
+          }))
+        }
         onChanged()
       }
       setBusy(true)
       setNotice(null)
-      setError(null)
+      setActionError(null)
       try {
         const message = await perform()
         if (message === null) return
-        setNotice(message)
-        if (clearNote) setNote('')
+        setNotice(describe(message))
+        if (clearNote) setDraft(prev => prev?.scope === taskScopeKey(task) && prev.text === note ? undefined : prev)
         await refreshAfterAction()
       } catch (err) {
         if (err instanceof ApiError && err.status === 409) {
           // 版本/提案身份冲突：后端未改状态，提示原因并刷新到最新状态再让用户重试。
-          setNotice(confirmConflictMessage(err.code))
-          await refreshAfterAction()
+          setNotice(describe(confirmConflictMessage(err.code)))
+          await refreshAfterAction(true)
         } else {
-          setError(errorText(err))
+          setActionError(`${taskTitle(task)}：${errorText(err)}。请核对任务状态后再操作。`)
+          // 写回超时可能已经生效。只读回任务，不自动重发控制动作。
+          await refreshAfterAction(true)
         }
       } finally {
         setBusy(false)
       }
     },
-    [onChanged, refreshDetail, reload],
+    [busy, checks, note, onChanged, refreshDetail, selectedId, stale],
   )
 
   const stop = useCallback(
     (task: TaskView) =>
       runTaskAction(task, async () => {
-        if (task.source === 'unified') {
-          // 正式任务按 task_id 走统一取消链。
-          await api.taskControl(task.taskId, 'cancel', note.trim() || undefined)
-          return '已按 task_id 向后端发出取消请求'
-        }
+        if (task.source !== 'legacy_goal') return null
         // 旧 Goal-only 会话沿用会话取消接口，按后端回执如实提示。
         const result = await api.cancel(task.sessionId)
         return result.cancelled ? '已向后端发出停止请求' : '该会话当前没有在运行，未发送停止'
       }),
-    [note, runTaskAction],
+    [runTaskAction],
   )
 
   const cancelScope = useCallback(
     (task: TaskView, scope: CancelScope) =>
       runTaskAction(task, async () => {
         const result = await api.cancel(task.sessionId, scope)
+        if (result.scope !== scope) return '停止回执与请求不一致，请核对最新状态'
         if (scope === 'turn') {
-          return result.cancelled ? '已停止当前前台轮次' : '当前没有在跑的前台轮次'
+          return result.cancelled ? '已向当前轮次发送停止请求' : '当前没有可停止的轮次'
         }
-        return result.driver_stopped
-          ? '已停止后台驱动并暂停目标'
-          : result.goal_paused
-            ? '没有在途驱动；已暂停目标相位'
-            : '没有在途的后台驱动'
+        if (result.task_paused) return '已暂停绑定任务'
+        if (result.goal_paused) return '已暂停目标'
+        if (result.driver_stopped && result.cancelled) return '已向后台轮次发送停止请求，暂停状态待确认'
+        return result.driver_inflight === false
+          ? '没有在途的后台驱动，未确认目标暂停'
+          : '未确认后台任务已暂停，请核对最新状态'
       }),
     [runTaskAction],
   )
@@ -298,16 +374,13 @@ export function TaskCenter({
         task,
         async () => {
           const goal = task.goal
-          const reason = note.trim() || undefined
+          const reason = task.taskId === selectedId ? note.trim() || undefined : undefined
           if (task.source === 'unified') {
             // 正式任务：全部按 task_id 调统一任务 API，不再借会话 Goal 裁决。
             if (action === 'pause' || action === 'resume' || action === 'cancel' || action === 'archive') {
-              await api.taskControl(task.taskId, action, reason)
+              const result = await api.taskControl(task.taskId, action, reason)
+              verifyTaskOperationReceipt(task, result?.task)
               return GOAL_ACTION_TEXT[action]
-            }
-            if (action === 'verify') {
-              await api.taskVerify(task.taskId, { verified: true, reason: reason ?? '' })
-              return GOAL_ACTION_TEXT.verify
             }
             if (action === 'reverify') {
               // B3/D1：重新核验必须由后端权威验收器重算，前端不得写 verified:true 冒充。
@@ -316,9 +389,8 @@ export function TaskCenter({
               const detail = result?.task?.verification?.reason || (verified ? '验收条件满足' : '验收条件未满足')
               return verified ? `系统重新核验通过：${detail}` : `系统重新核验未通过：${detail}`
             }
-            // 其余动作（如 clear）没有统一任务接口，沿用按取消处理。
-            await api.taskControl(task.taskId, 'cancel', reason)
-            return GOAL_ACTION_TEXT[action]
+            // 清除旧 Goal 与取消任务不是同一动作。
+            return null
           }
           // 旧 Goal-only 会话：只读兼容投影，控制走原有会话 Goal 接口（goal_id + revision 做 CAS）。
           if (!goal) return null
@@ -328,7 +400,7 @@ export function TaskCenter({
               ? `重新核验通过：${result.reason || '验收条件满足'}`
               : `重新核验未通过：${result.reason || '验收条件不满足'}`
           }
-          if (action === 'archive' || action === 'verify') return null
+          if (action === 'archive' || action === 'cancel') return null
           const fn =
             action === 'pause'
               ? api.pauseGoal
@@ -340,7 +412,7 @@ export function TaskCenter({
         },
         { clearNote: true },
       ),
-    [note, runTaskAction],
+    [note, runTaskAction, selectedId],
   )
 
   const amend = useCallback(
@@ -368,17 +440,18 @@ export function TaskCenter({
         task,
         async () => {
           const goal = task.goal
+          const reason = task.taskId === selectedId ? note.trim() : ''
           if (task.source === 'unified') {
-            await api.taskVerify(task.taskId, { verified: true, reason: note.trim() || '人工核验通过' })
+            await api.taskVerify(task.taskId, { verified: true, reason: reason || '人工核验通过' })
             return '已写入人工确认结论（由用户确认，非系统重新核验）'
           }
           if (!goal) return null
-          await api.confirmCompletion(task.sessionId, goal.id, goal.revision, note.trim() || undefined)
+          await api.confirmCompletion(task.sessionId, goal.id, goal.revision, reason || undefined)
           return '已写入人工确认（可审计的 manual 核验结论）'
         },
         { clearNote: true },
       ),
-    [note, runTaskAction],
+    [note, runTaskAction, selectedId],
   )
 
   const briefChange = useCallback(
@@ -408,22 +481,24 @@ export function TaskCenter({
   )
 
   const selectTask = useCallback((task: TaskView) => {
-    setSelectedId(task.taskId)
-    setDetail((prev) => (prev && prev.taskId === task.taskId ? prev : task))
+    if (selected.current === task.taskId) void refreshDetail(task.taskId)
+    setPicked({ id: task.taskId, visit: focusVisit })
     setNotice(null)
-    setDetailError(null)
-  }, [])
+  }, [focusVisit, refreshDetail])
 
   /**
    * 收件箱行动卡的主按钮：只放后端真实支持的一步动作。
-   * 审批仍去对话页的审批弹窗处理（任务中心没有审批接口）；待核验可直接人工确认；中断/阻塞/暂停可恢复。
+   * 审批交给统一中心；未接入中心的宿主仍可打开所属会话。任务页不自行发决定。
    */
   const quickActionFor = useCallback(
     (task: TaskView): { label: string; hint: string; run: () => void } | null => {
-      if (task.status === 'waiting_approval' || task.pendingApprovals > 0) {
+      if (task.pendingApprovals > 0 && onOpenApprovals) {
+        return { label: '查看审批', hint: '在审批中心核对任务、来源和操作范围', run: onOpenApprovals }
+      }
+      if (task.pendingApprovals > 0 && task.sessionId) {
         return {
-          label: '去批准',
-          hint: '审批在对话页的审批弹窗里处理',
+          label: '查看会话审批',
+          hint: '打开所属会话，审批前请核对任务、来源和操作范围',
           run: () => onOpenSession(task.sessionId),
         }
       }
@@ -442,7 +517,7 @@ export function TaskCenter({
       }
       return null
     },
-    [confirm, control, onOpenSession],
+    [confirm, control, onOpenSession, onOpenApprovals],
   )
 
   return (
@@ -450,19 +525,28 @@ export function TaskCenter({
       <header className="tasks__head">
         <div>
           <h2 className="tasks__title">任务中心</h2>
-          {tasks.length > 0 && <p className="tasks__sub">选择任务，查看进度、产出和核验结果。</p>}
+          {tasks.length > 0 && <p className="tasks__sub">选择任务，查看最近活动、执行状态和核验结果。</p>}
         </div>
-        <button type="button" className="btn btn--ghost" onClick={() => void reload()} disabled={loading}>
-          <Icon name="refresh" size={14} />
-          重新扫描
-        </button>
+        <div className="tasks__headtools">
+          <TaskCreateDialog sessions={sessions} currentId={currentId}
+            onRefresh={onChanged}
+            onView={id => {
+              if (selected.current === id) void refreshDetail(id)
+              setPicked({ id, visit: focusVisit, direct: true })
+              setNotice(null)
+            }} />
+          <button type="button" className="btn btn--ghost" onClick={() => void reload()} disabled={loading}>
+            <Icon name="refresh" size={14} />
+            重新扫描
+          </button>
+        </div>
         {headerActions}
       </header>
 
-      <div className="tasks__chips" role="tablist" aria-label="任务筛选">
+      <div className="tasks__chips">
+        <div className="tasks__chips" role="tablist" aria-label="任务筛选">
         {FILTERS.map((item) => {
-          const count =
-            item.key === 'all' ? tasks.length : tasks.filter((task) => matchesFilter(task, item.key)).length
+          const count = countFor(item.key)
           return (
             <button
               key={item.key}
@@ -477,13 +561,17 @@ export function TaskCenter({
             </button>
           )
         })}
-        {counts.unverified ? (
-          <span className="tasks__hint">
-            <Icon name="alert" size={12} /> {counts.unverified} 个任务等待核验
-          </span>
-        ) : null}
+        </div>
+        <select className="tasks__status" aria-label="按任务状态筛选"
+          value={STATUS_FILTERS.some(key => key === filter) ? filter : 'all'}
+          onChange={event => setFilter(STATUS_FILTERS.find(key => key === event.target.value) ?? 'all')}>
+          <option value="all">全部状态</option>
+          {STATUS_FILTERS.map(key => (
+            <option key={key} value={key}>{TASK_STATUS_LABEL[key]} · {countFor(key)}</option>
+          ))}
+        </select>
         {source === 'api' && !loading && (
-          <span className="tasks__hint tasks__hint--faint">聚合接口 · 已扫描 {scanned} 个会话</span>
+          <span className="tasks__hint tasks__hint--faint">聚合接口 · 已扫描 {scanned} 个会话 · 统计仅含已加载的 {tasks.length} 项</span>
         )}
       </div>
 
@@ -492,31 +580,39 @@ export function TaskCenter({
           {error}
         </div>
       )}
+      {actionError && <div className="err" role="alert">{actionError}</div>}
       {truncated && (
         <div className="tasks__banner">
           会话数量超过后端有界扫描上限，更早的会话未纳入本次聚合；可打开具体会话查看任务。
         </div>
       )}
       {partial && <div className="tasks__banner">部分会话读取失败，下列任务可能不完整。</div>}
+      {windowSize > 200 && <div className="tasks__banner">已展开多页，仅当前详情自动更新。请重新扫描以刷新列表。</div>}
+      {focused && !visible.some(task => task.taskId === selectedId) && visible.length > 0 && (
+        <div className="tasks__banner">{manual?.direct ? '新建' : '通知指定'}的任务不在当前列表内，已单独查询详情。</div>
+      )}
       {notice && (
         <div className="tasks__banner tasks__banner--ok" role="status" onClick={() => setNotice(null)}>
-          {notice}
+          {notice.taskId === selectedId ? notice.message : `${notice.title}（${notice.taskId}）：${notice.message}`}
         </div>
       )}
 
-      <div className={visible.length ? 'tasks__body' : 'tasks__body tasks__body--empty'}>
+      <div className={visible.length || focused ? 'tasks__body' : 'tasks__body tasks__body--empty'}>
         <div className="tasks__list tasks__list--inbox" aria-label="任务列表">
           {loading && tasks.length === 0 && <div className="tasks__empty">正在读取任务…</div>}
-          {!loading && visible.length === 0 && (
+          {!loading && visible.length === 0 && focused && (
+            <div className="tasks__empty">当前列表没有匹配项，已按指定任务编号单独查询详情。</div>
+          )}
+          {!loading && visible.length === 0 && !focused && (
             <div className="tasks__empty">
               <Icon name="zap" size={20} />
-              <span>{tasks.length === 0 ? '还没有带目标的任务' : '这个筛选下没有任务'}</span>
+              <span>{nextCursor || partial || truncated || error ? '已加载的任务中暂无匹配项' : tasks.length === 0 ? '还没有带目标的任务' : '这个筛选下没有任务'}</span>
               <span className="tasks__emptysub">
-                {tasks.length ? '切换到「全部」查看其他任务。' : '在对话里点「设定目标」，就可以在这里跟踪进度。'}
+                {nextCursor ? '还有任务未加载，可继续查找。' : tasks.length ? '切换到「全部」查看其他任务。' : '点「新建任务」选择项目，或在对话里点「设定目标」来跟踪进度。'}
               </span>
             </div>
           )}
-          {!loading && visible.length > 0 && (
+          {visible.length > 0 && (
             <div className="tinbox">
               <div className="tstats" aria-label="任务概览">
                 <div className="tstat">
@@ -578,7 +674,7 @@ export function TaskCenter({
                                 {task.pendingApprovals > 0 && (
                                   <span>{task.pendingApprovals} 个待审批</span>
                                 )}
-                                <span>{formatTime(task.goal?.updated_at ?? task.meta.created)}</span>
+                                <span>{formatTime(task.updatedAt ?? task.meta.created)}</span>
                               </span>
                               {task.reason && (
                                 <span className="taskcard__reason">{task.reason}</span>
@@ -590,7 +686,7 @@ export function TaskCenter({
                                   type="button"
                                   className="btn btn--primary btn--tiny"
                                   title={action.hint}
-                                  disabled={busy}
+                                  disabled={busy || checks.has(task.taskId) || (picked && !detail)}
                                   onClick={action.run}
                                 >
                                   {action.label}
@@ -622,7 +718,7 @@ export function TaskCenter({
                             {task.pendingApprovals > 0 && (
                               <span>{task.pendingApprovals} 个待审批</span>
                             )}
-                            <span>{formatTime(task.goal?.updated_at ?? task.meta.created)}</span>
+                            <span>{formatTime(task.updatedAt ?? task.meta.created)}</span>
                           </span>
                           {task.reason && <span className="taskcard__reason">{task.reason}</span>}
                         </button>
@@ -630,36 +726,38 @@ export function TaskCenter({
                 </section>
               ))}
 
-              {nextCursor && source === 'api' && (
-                <button
-                  type="button"
-                  className="btn btn--ghost"
-                  onClick={() => void loadMore()}
-                  disabled={loadingMore}
-                >
-                  {loadingMore ? '加载中…' : '加载更多任务'}
-                </button>
-              )}
             </div>
+          )}
+          {nextCursor && source === 'api' && (
+            <button type="button" className="btn btn--ghost tasks__more"
+              onClick={() => void loadMore()} disabled={loadingMore || loading}>
+              {loadingMore ? '加载中…' : '加载更多任务'}
+            </button>
           )}
         </div>
 
-        <section className="tasks__detail" aria-label="任务详情" hidden={!visible.length}>
-          {detailError && <div className="err">{detailError}</div>}
+        <section className="tasks__detail" aria-label="任务详情" hidden={!visible.length && !focused}>
+          {detailError && <div className="err" role="alert">{detailError}
+            {selectedId && <button className="btn btn--ghost btn--tiny" type="button" onClick={() => void refreshDetail(selectedId)}>重试读取</button>}
+          </div>}
           {!detail ? (
             <div className="tasks__empty">
-              <span>选择一个任务查看目标、计划、轮次与核验结论。</span>
+              <span>{focused ? (detailError ? '无法打开指定任务。' : '正在读取指定任务…') : '选择一个任务查看目标、计划、轮次与核验结论。'}</span>
             </div>
           ) : (
             <TaskDetail
+              key={taskScopeKey(detail)}
               task={detail}
-              busy={busy}
+              busy={busy || checks.has(detail.taskId)}
               note={note}
-              subagents={subagents}
-              onNote={setNote}
+              subagents={snapshot?.subagents ?? []}
+              executionTrace={detailError ? undefined : snapshot?.executionTrace}
+              onOpenApprovals={onOpenApprovals}
+              onNote={text => setDraft({ taskId: detail.taskId, scope: taskScopeKey(detail), text })}
               onStop={() => void stop(detail)}
               onCancelScope={(scope) => void cancelScope(detail, scope)}
               onControl={(action) => void control(detail, action)}
+              onAddRounds={additional => void runTaskAction(detail, () => extendRoundBudget(detail, additional))}
               onConfirm={() => void confirm(detail)}
               onAmend={(requirements) => void amend(detail, requirements)}
               onBriefChange={(action) => void briefChange(detail, action)}
@@ -674,36 +772,58 @@ export function TaskCenter({
   )
 }
 
+function AddRounds({ busy, onAdd }: { busy: boolean; onAdd: (n: number) => void }) {
+  const [raw, setRaw] = useState('')
+  const n = taskRounds(raw)
+  return (
+    <div className="taskcreate__grid">
+      <input className="field__input" inputMode="numeric" aria-label="追加轮数" placeholder="1–10000 轮"
+        value={raw} disabled={busy} onChange={e => setRaw(e.target.value)} />
+      <button type="button" className="btn btn--tiny" disabled={busy || !n} onClick={e => {
+        if (!n || e.detail > 1) return
+        setRaw('')
+        onAdd(n)
+      }}>追加轮数</button>
+    </div>
+  )
+}
+
 function TaskDetail({
   task,
   busy,
   note,
   subagents,
+  executionTrace,
   onNote,
   onStop,
   onCancelScope,
   onControl,
+  onAddRounds,
   onConfirm,
   onAmend,
   onBriefChange,
+  onOpenApprovals,
   onOpen,
 }: {
   task: TaskView
   busy: boolean
   note: string
   subagents: TaskAggregateItem[]
+  executionTrace?: TaskExecutionTrace
   onNote: (value: string) => void
   onStop: () => void
   onCancelScope: (scope: CancelScope) => void
   onControl: (action: GoalAction) => void
+  onAddRounds: (n: number) => void
   onConfirm: () => void
   onAmend: (requirements: string[]) => void
   onBriefChange: (action: 'confirm' | 'reject') => void
+  onOpenApprovals?: () => void
   onOpen: () => void
 }) {
   const goal = task.goal
   const verification = task.verification
-  const acceptance = goal?.acceptance ?? null
+  const acceptance = task.brief ? { conditions: task.brief.acceptance, source: '任务书' } : goal?.acceptance
   const done = task.todos.filter((item) => item.status === 'completed').length
   const recovery = task.recovery
   const briefRequirementsKey = (task.brief?.requirements ?? []).join('\u0000')
@@ -858,9 +978,12 @@ function TaskDetail({
       )}
 
       <dl className="taskfact">
+        {task.source === 'unified' && task.meta.cwd && (
+          <div><dt>任务目录</dt><dd><code>{task.meta.cwd}</code></dd></div>
+        )}
         <div>
           <dt>任务目标</dt>
-          <dd>{goal ? goal.objective : '这个会话没有登记目标（只有对话轮次）。'}</dd>
+          <dd>{task.brief?.objective || task.objective || goal?.objective || '未登记任务目标'}</dd>
         </div>
         <div>
           <dt>执行轮次</dt>
@@ -869,17 +992,30 @@ function TaskDetail({
               <>
                 已开始 {goal.rounds_started} / 上限 {goal.max_rounds} 轮 · 目标相位 {goal.phase}
               </>
-            ) : (
-              '—'
-            )}
+            ) : task.projection?.round_no != null ? `主会话最近关联轮次：${task.projection.round_no}` : '暂无可归属的轮次记录'}
           </dd>
         </div>
+        {task.source === 'unified' && <div>
+          <dt>允许操作</dt>
+          <dd>{task.operationMode ? TASK_OPERATION_LABEL[task.operationMode] : '服务端未提供可核对的操作上限'}
+            <p className="taskdetail__faint">仅表示任务上限，实际执行仍受系统权限、审批、后台与隔离策略约束。</p>
+          </dd>
+        </div>}
+        {task.source === 'unified' && <div>
+          <dt>任务总轮数</dt>
+          <dd>{task.roundBudget ? <>
+            已用 {task.roundBudget.used} / {task.roundBudget.limit} 轮
+            {task.taskStatus === 'paused' && task.roundBudget.used === task.roundBudget.limit &&
+              <p className="taskdetail__faint">轮数已用完。核对执行记录后可追加，追加不会自动恢复。</p>}
+            {task.taskStatus === 'paused' && task.actions.extend_rounds === true && !!task.revision && (
+              <AddRounds key={task.revision} busy={busy} onAdd={onAddRounds} />
+            )}
+          </> : '服务端未提供可核对的轮数预算'}</dd>
+        </div>}
         <div>
           <dt>执行时间</dt>
           <dd>
-            {goal
-              ? `创建 ${formatTime(goal.created_at)} · 更新 ${formatTime(goal.updated_at)}`
-              : `会话创建 ${formatTime(task.meta.created)}`}
+            创建 {formatTime(task.meta.created)} · 更新 {formatTime(task.updatedAt)}
           </dd>
         </div>
         <div>
@@ -887,7 +1023,7 @@ function TaskDetail({
           <dd>
             {verification ? (
               <>
-                <b>{verification.state}</b>（{verificationSourceLabel(verification.source)}） ·{' '}
+                <b>{verification.state}</b>（{verification.source === 'model' ? '模型声明' : verification.source === 'user' ? '人工确认' : verification.source === 'unknown' ? '来源未知' : verificationSourceLabel(verification.source)}） ·{' '}
                 {verification.label}
                 {verification.reason ? ` · ${verification.reason}` : ''}
                 <span className="taskdetail__faint">
@@ -929,6 +1065,11 @@ function TaskDetail({
           </div>
         )}
       </dl>
+
+      {task.source === 'unified' && <>
+        {task.primarySessionId && <ExecutionTrace trace={executionTrace} />}
+        <TaskHistory taskId={task.taskId} revision={task.revision} />
+      </>}
 
       <details className="taskdetail__tech">
         <summary>技术字段：四态 · 任务 ID · 修订号（排障时看）</summary>
@@ -988,7 +1129,7 @@ function TaskDetail({
         </div>
       )}
 
-      <div className="taskdetail__section">
+      {task.source === 'legacy_goal' && <div className="taskdetail__section">
         <h4 className="taskdetail__h4">
           Todo 计划 <span className="taskdetail__faint">{task.todos.length ? `${done}/${task.todos.length} 完成` : ''}</span>
         </h4>
@@ -1005,12 +1146,12 @@ function TaskDetail({
             ))}
           </ul>
         )}
-      </div>
+      </div>}
 
       <div className="taskdetail__section taskdetail__deliver">
         <h4 className="taskdetail__h4">产出与交付</h4>
         <p className="taskdetail__faint">
-          当前后端未提供产物字段；任务产出的文件、报告或变更请到会话里查看。
+          暂无可下载的产物列表。{task.sessionId && '文件和报告请到会话里查看。'}
         </p>
       </div>
 
@@ -1020,7 +1161,7 @@ function TaskDetail({
           {task.approvals.length > 0 ? (
             <ul className="taskdetail__list">
               {task.approvals.map((item) => (
-                <li key={item.tool_call_id}>
+                <li key={item.id || item.tool_call_id}>
                   <code>{item.tool}</code> · {item.reason || '需要确认'}
                   {item.danger ? `（风险 ${item.danger}）` : ''}
                   {item.must_confirm ? ' · 必须逐次确认' : ''}
@@ -1030,7 +1171,8 @@ function TaskDetail({
           ) : (
             <p className="taskdetail__faint">后端报告有 {pendingCount} 个待审批调用。</p>
           )}
-          <p className="taskdetail__faint">审批需要在对话页的审批弹窗里处理，任务中心只展示真实待审批项。</p>
+          {onOpenApprovals ? <button type="button" className="btn" onClick={onOpenApprovals}>打开审批中心</button>
+            : <p className="taskdetail__faint">请在所属会话中核对审批请求。</p>}
         </div>
       )}
 
@@ -1119,7 +1261,7 @@ function TaskDetail({
                   人工确认已完成
                 </button>
               )}
-              {task.canClear && (
+              {task.source === 'legacy_goal' && task.canClear && (
                 <button
                   type="button"
                   className="btn"
@@ -1127,17 +1269,6 @@ function TaskDetail({
                   disabled={busy}
                 >
                   清除目标
-                </button>
-              )}
-              {task.canVerify && (
-                <button
-                  type="button"
-                  className="btn"
-                  onClick={() => onControl('verify')}
-                  disabled={busy}
-                  title="写入人工核验结论（用户人工确认，非系统重新核验）"
-                >
-                  人工核验通过
                 </button>
               )}
               {task.canArchive && (
@@ -1157,7 +1288,7 @@ function TaskDetail({
                   onClick={() => onControl('cancel')}
                   disabled={busy}
                 >
-                  取消任务
+                  {task.canStop ? '停止并取消任务' : '取消任务'}
                 </button>
               )}
             </div>
@@ -1226,17 +1357,17 @@ function TaskDetail({
       )}
 
       <div className="taskdetail__actions">
-        <button type="button" className="btn btn--ghost" onClick={onOpen}>
+        {task.sessionId && <button type="button" className="btn btn--ghost" onClick={onOpen}>
           <Icon name="message" size={14} />
           打开会话
-        </button>
+        </button>}
         {task.canCancelTurn && (
           <button
             type="button"
             className="btn"
             onClick={() => onCancelScope('turn')}
             disabled={busy}
-            title="只停止当前前台轮次"
+            title="向当前运行的轮次发送停止请求"
           >
             停止当前轮次
           </button>
@@ -1247,23 +1378,23 @@ function TaskDetail({
             className="btn"
             onClick={() => onCancelScope('driver')}
             disabled={busy}
-            title="停止后台驱动并暂停目标（不会取消目标本身）"
+            title="请求停止后台轮次并暂停目标，不影响前台对话"
           >
             停止后台驱动
           </button>
         )}
-        {task.canStop && (
+        {task.source === 'legacy_goal' && task.canStop && (
           <button type="button" className="btn btn--danger" onClick={onStop} disabled={busy}>
             <Icon name="stop" size={13} />
             停止任务
           </button>
         )}
-        {task.status === 'paused' && !task.canResume && (
+        {task.status === 'paused' && !task.canResume && !task.actions.extend_rounds && (
           <span className="taskdetail__faint">目标处于暂停相位，当前后端未给出可恢复操作提示。</span>
         )}
         {task.status === 'background' && (
           <span className="taskdetail__faint">
-            后台驱动器正在推进该目标；刷新或断线不会让它变成完成。
+            该目标可由后台继续执行，实际进度以最新状态为准。
           </span>
         )}
       </div>

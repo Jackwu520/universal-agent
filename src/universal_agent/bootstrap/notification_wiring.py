@@ -15,6 +15,8 @@ from __future__ import annotations
 
 from typing import Any
 
+from pydantic import Field
+
 from universal_agent.agent.runtime_events import NoticeRaised
 from universal_agent.notification.adapters import (
     EVENT_NOTIFICATION,
@@ -36,6 +38,11 @@ from universal_agent.notification.service import (
     notify_phase_from_notification,
 )
 from universal_agent.notification.store import NotificationStore
+
+
+class _InAppNotice(NoticeRaised):
+    # 仅供 SSE 出队时重新核对通知原件；不改变客户端的 text/source 帧协议。
+    note_id: str = Field(exclude=True)
 
 
 def build_notification_service(
@@ -60,7 +67,11 @@ def build_notification_service(
         try:
             await notice_bus.emit(
                 EVENT_NOTIFICATION,
-                NoticeRaised(text=content, source=f"unified_notification:{note.source.value}"),
+                _InAppNotice(
+                    note_id=note.id,
+                    text=content,
+                    source=f"unified_notification:{note.source.value}",
+                ),
             )
             return DeliveryOutcome(accepted=True, confirmed=False, detail="notice_bus relay")
         except Exception as exc:  # 渠道异常隔离

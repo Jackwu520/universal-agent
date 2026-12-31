@@ -709,7 +709,10 @@ class JsonlStore:
         return await asyncio.to_thread(self._read_meta_sync, session_id)
 
     def _read_meta_sync(self, session_id: SessionId) -> SessionMeta:
-        path = self.session_dir(session_id) / META_FILE
+        return self._read_meta_at(self.session_dir(session_id) / META_FILE, session_id)
+
+    @staticmethod
+    def _read_meta_at(path: Path, session_id: SessionId) -> SessionMeta:
         if not path.exists():
             raise SessionError(f"session not found: {session_id}", code=ErrorCode.SESSION_NOT_FOUND)
         try:
@@ -755,6 +758,37 @@ class JsonlStore:
                 f"session not found: {meta.session_id}", code=ErrorCode.SESSION_NOT_FOUND
             )
         _atomic_write(meta_path, meta.model_dump_json(indent=2).encode("utf-8"))
+
+    async def deletion_outcome(self, session_id: SessionId) -> bool | None:
+        """删除意图对账：已移入回收站 / 原记录在位 / 未知。不修改文件。"""
+        return await asyncio.to_thread(self._deletion_outcome_sync, session_id)
+
+    def _deletion_outcome_sync(self, session_id: SessionId) -> bool | None:
+        directory = self.session_dir(session_id)
+        try:
+            try:
+                directory.lstat()
+            except FileNotFoundError:
+                # 仅缺 meta、整个存储掉线、或没有此会话的回收记录都不能确认删除。
+                trash = self.root / TRASH_DIR
+                if trash.resolve(strict=True) != trash.absolute():
+                    return None
+                for entry in trash.iterdir():
+                    if not entry.name.startswith(f"{session_id}_"):
+                        continue
+                    path = entry / META_FILE
+                    if path.resolve(strict=True) != path.absolute():
+                        return None
+                    meta = self._read_meta_at(path, session_id)
+                    if meta.session_id == session_id:
+                        return True
+                return None
+            path = directory / META_FILE
+            if path.resolve(strict=True) != path.absolute():
+                return None
+            return False if self._read_meta_sync(session_id).session_id == session_id else None
+        except (OSError, RuntimeError, SessionError, ValueError):
+            return None
 
     async def delete(self, session_id: SessionId) -> None:
         """删除会话：移进 `_trash/`，不 `rmtree`。

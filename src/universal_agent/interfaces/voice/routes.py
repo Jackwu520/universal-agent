@@ -7,7 +7,7 @@
 
 - `GET /voice/status`（admin）：`enabled/available/reason/asr/tts/sample_rate/
   tts_sample_rate/speakers/missing`；不加载模型。
-- `WS /voice/stream`：鉴权复用 admin 会话 cookie、query `token=` 或 header
+- `WS /voice/stream`：鉴权复用设备会话 cookie 或本机 header
   `x-ua-control-token`，并且与 `/terminal/stream` 同一口径只接受本机回环来源
   （非回环即使带对凭据也拒）；不满足时在 accept 之前 `close(4403)` 且不加载引擎；
   真实 uvicorn 会把它表现为握手阶段 HTTP 403（只有 TestClient 能看到 4403
@@ -39,6 +39,7 @@ from universal_agent.interfaces.api.product_support import ApiDeps
 from universal_agent.interfaces.api.ws_auth import (
     WS_BAD_AUTH_CODE,
     authorize_websocket,
+    open_ws_resource,
     send_ws_error,
 )
 from universal_agent.voice.errors import (
@@ -184,7 +185,7 @@ def register_voice_routes(api: Any, deps: ApiDeps, admin_dependencies: list[Any]
             return
         # 引擎懒加载放到线程：加载 ~0.8s，不得阻塞事件循环。
         try:
-            stream = await asyncio.to_thread(service.open_asr_stream)
+            stream = await open_ws_resource(websocket, service.open_asr_stream)
         except VoiceUnavailableError as exc:
             await _send_error(websocket, "UNAVAILABLE", str(exc))
             await websocket.close(code=1011)

@@ -9,6 +9,7 @@ import type { AppearanceConfig } from '../../core/state/theme'
 import { TabBar } from '../../shared/TabBar'
 import { useNarrow } from '../../shared/useNarrow'
 import { CapabilitySections } from '../capability/CapabilitySections'
+import { LoginDevices } from '../auth/AuthPanel'
 import { HomeApp } from '../home/HomeApp'
 import { DiagnosticsPanel } from '../ops/DiagnosticsPanel'
 import { OpsPage } from '../ops/OpsCenter'
@@ -118,7 +119,10 @@ export function SettingsPage({
             />
           )}
           {active === 'device' && <DeviceVoicePane />}
-          {active === 'look' && <LookPane section={workspace ? 'general' : 'all'} appearance={appearance} onAppearance={onAppearance} />}
+          {active === 'look' && <>
+            <LoginDevices />
+            <LookPane section={workspace ? 'general' : 'all'} appearance={appearance} onAppearance={onAppearance} />
+          </>}
           {active === 'advanced' && workspace && (
             <div className="pane">
               {workspace.permissions}

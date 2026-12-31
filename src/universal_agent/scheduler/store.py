@@ -31,7 +31,8 @@ import copy
 import json
 import logging
 import threading
-from collections.abc import Callable
+from collections.abc import Callable, Iterator
+from contextlib import contextmanager
 from datetime import datetime, timedelta
 from pathlib import Path
 from typing import Any, Literal
@@ -56,12 +57,14 @@ from universal_agent.scheduler.contracts import (
     TriggerRecord,
     TriggerStatus,
     decode_legacy_interval,
+    dedupe_key_for,
     initial_next_fire,
     is_stale_schedule_trigger,
     legacy_reminder_fields,
     resolve_timezone,
     timing_for_legacy_reminder,
     to_utc,
+    trigger_id_for,
 )
 
 _LOGGER = logging.getLogger(__name__)
@@ -71,6 +74,10 @@ class SchedulerStateError(ValueError):
     """持久化调度状态损坏/不可解析（fail-closed）。"""
 
 
+class ScheduleChanged(ValueError):
+    """物化期间原配置或游标已失效，放弃旧批次。"""
+
+
 def _utc_checked(value: datetime | None) -> datetime | None:
     if value is None:
         return None
@@ -78,7 +85,7 @@ def _utc_checked(value: datetime | None) -> datetime | None:
 
 
 def _write_json(path: Path, payload: Any) -> None:
-    _atomic_write_text(path, json.dumps(payload, ensure_ascii=False, indent=2))
+    _atomic_write_text(path, json.dumps(payload, ensure_ascii=False, indent=2), durable=True)
 
 
 class _LegacyReminder(StrictModel):
@@ -157,6 +164,12 @@ class SchedulerStore:
         with self._lock:
             if self._loaded:
                 return
+            # 写失败可能发生在 replace 前，也可能在目录 fsync 或旧投影时。
+            # 不猜哪份已提交；下次访问在同一锁内从两份权威文件重新构建。
+            self._schedules.clear()
+            self._triggers.clear()
+            self._dedupe.clear()
+            self._load_errors.clear()
             if self.schedules_path.exists():
                 raw = read_json_array(
                     self.schedules_path, label="schedules", error=SchedulerStateError
@@ -246,14 +259,22 @@ class SchedulerStore:
             self._write_schedules_unlocked(project_legacy=False)
 
     def _write_schedules_unlocked(self, *, project_legacy: bool = True) -> None:
-        payload = [schedule.model_dump(mode="json") for schedule in self._schedules.values()]
-        _write_json(self.schedules_path, payload)
-        if project_legacy:
-            self._write_legacy_projection_unlocked()
+        try:
+            payload = [schedule.model_dump(mode="json") for schedule in self._schedules.values()]
+            _write_json(self.schedules_path, payload)
+            if project_legacy:
+                self._write_legacy_projection_unlocked()
+        except BaseException:
+            self._loaded = False
+            raise
 
     def _write_triggers_unlocked(self) -> None:
-        payload = [trigger.model_dump(mode="json") for trigger in self._triggers.values()]
-        _write_json(self.triggers_path, payload)
+        try:
+            payload = [trigger.model_dump(mode="json") for trigger in self._triggers.values()]
+            _write_json(self.triggers_path, payload)
+        except BaseException:
+            self._loaded = False
+            raise
 
     def _write_legacy_projection_unlocked(self) -> None:
         path = self.legacy_reminders_path
@@ -336,31 +357,59 @@ class SchedulerStore:
         self,
         schedule_id: str,
         *,
+        expected: ScheduleDefinition,
         next_fire_at: datetime | None,
         complete: bool,
         fired_count: int,
         fired_at: datetime | None,
         now: datetime,
+        last_trigger_id: str | None = None,
+        skipped: bool = False,
     ) -> ScheduleDefinition:
         with self._lock:
             self.load()
             schedule = self._schedules.get(schedule_id)
             if schedule is None:
                 raise KeyError(schedule_id)
+            if schedule != expected or schedule.status is not ScheduleStatus.ACTIVE:
+                return schedule
             changes: dict[str, Any] = {
                 "next_fire_at": None if next_fire_at is None else to_utc(next_fire_at),
                 "updated_at": to_utc(now),
+                "last_skipped_at": to_utc(now) if skipped else None,
             }
-            if complete:
+            limit = schedule.prompt_limit
+            if complete or (limit is not None and schedule.fire_count + fired_count >= limit):
                 changes["status"] = ScheduleStatus.COMPLETED
+                changes["next_fire_at"] = None
             if fired_count > 0:
                 changes["fire_count"] = schedule.fire_count + fired_count
+                changes["last_trigger_id"] = last_trigger_id
                 if fired_at is not None:
                     changes["last_fired_at"] = to_utc(fired_at)
             updated = schedule.model_copy(update=changes)
             self._schedules[schedule_id] = updated
             self._write_schedules_unlocked()
             return updated
+
+    def settle_prompt_limits(self, *, now: datetime) -> None:
+        """最后一轮已结算才撤销；重启补收尾，绝不按旧实例裸 ID 撤销新配置。"""
+        with self._lock:
+            self.load()
+            waiting = {
+                (row.schedule_id, row.schedule_version)
+                for row in self._triggers.values()
+                if row.is_prompt and row.status is TriggerStatus.PENDING
+            }
+            for schedule in list(self._schedules.values()):
+                limit = schedule.prompt_limit
+                if (
+                    limit is not None
+                    and schedule.status is ScheduleStatus.COMPLETED
+                    and schedule.fire_count >= limit
+                    and (schedule.id, schedule.version) not in waiting
+                ):
+                    self._set_schedule_status_unlocked(schedule, ScheduleStatus.CANCELLED, now)
 
     def _set_schedule_status_unlocked(
         self,
@@ -397,9 +446,18 @@ class SchedulerStore:
             self._write_triggers_unlocked()
         return updated
 
-    def pause_schedule(self, schedule_id: str, *, now: datetime) -> ScheduleDefinition:
+    def _check_version_unlocked(self, schedule_id: str, expected_version: int | None) -> None:
+        if expected_version is not None:
+            current = self._schedules.get(schedule_id)
+            if current is None or current.version != expected_version:
+                raise ScheduleChanged("schedule changed; refresh before acting")
+
+    def pause_schedule(
+        self, schedule_id: str, *, now: datetime, expected_version: int | None = None
+    ) -> ScheduleDefinition:
         with self._lock:
             self.load()
+            self._check_version_unlocked(schedule_id, expected_version)
             schedule = self._schedules.get(schedule_id)
             if schedule is None:
                 raise KeyError(schedule_id)
@@ -413,9 +471,12 @@ class SchedulerStore:
             )
             return updated if updated is not None else schedule
 
-    def resume_schedule(self, schedule_id: str, *, now: datetime) -> ScheduleDefinition:
+    def resume_schedule(
+        self, schedule_id: str, *, now: datetime, expected_version: int | None = None
+    ) -> ScheduleDefinition:
         with self._lock:
             self.load()
+            self._check_version_unlocked(schedule_id, expected_version)
             schedule = self._schedules.get(schedule_id)
             if schedule is None:
                 raise KeyError(schedule_id)
@@ -428,9 +489,12 @@ class SchedulerStore:
             )
             return updated if updated is not None else schedule
 
-    def cancel_schedule(self, schedule_id: str, *, now: datetime) -> bool:
+    def cancel_schedule(
+        self, schedule_id: str, *, now: datetime, expected_version: int | None = None
+    ) -> bool:
         with self._lock:
             self.load()
+            self._check_version_unlocked(schedule_id, expected_version)
             schedule = self._schedules.get(schedule_id)
             if schedule is None or schedule.status is ScheduleStatus.CANCELLED:
                 return False
@@ -566,11 +630,85 @@ class SchedulerStore:
                 raise SchedulerStateError(
                     f"trigger id collision without matching dedupe_key: {trigger.id}"
                 )
+            if trigger.is_prompt:
+                schedule = self._schedules.get(trigger.schedule_id or "")
+                if (
+                    schedule is None
+                    or is_stale_schedule_trigger(schedule, trigger)
+                    or schedule.next_fire_at is None
+                    or schedule.next_fire_at > trigger.scheduled_for
+                    or trigger.fire_count <= schedule.fire_count
+                ):
+                    raise ScheduleChanged("scheduled prompt no longer due")
             self._triggers[trigger.id] = trigger
             self._dedupe[trigger.dedupe_key] = trigger.id
             self._prune_unlocked(to_utc(self._clock.now()))
             self._write_triggers_unlocked()
             return trigger, True
+
+    def _prompt_current_unlocked(self, trigger: TriggerRecord) -> bool:
+        schedule = self._schedules.get(trigger.schedule_id or "")
+        return (
+            trigger.is_prompt
+            and trigger.delivery_guarded
+            and trigger.status is TriggerStatus.PENDING
+            and self._triggers.get(trigger.id) == trigger
+            and schedule is not None
+            and not is_stale_schedule_trigger(schedule, trigger)
+            and trigger.payload == schedule.payload
+            and trigger.scope == schedule.scope
+            and trigger.id == trigger_id_for(schedule.id, schedule.version, trigger.scheduled_for)
+            and trigger.dedupe_key
+            == dedupe_key_for(schedule.id, schedule.version, trigger.scheduled_for)
+            and self._dedupe.get(trigger.dedupe_key) == trigger.id
+            and 0 < trigger.fire_count <= schedule.fire_count
+            and (schedule.next_fire_at is None or schedule.next_fire_at > trigger.scheduled_for)
+        )
+
+    def claim_prompt(self, trigger: TriggerRecord, *, now: datetime) -> TriggerRecord | None:
+        """只在推进落盘后，按同一实例比较并持久认领。无租约，重启绝不重新发放。"""
+        with self._lock:
+            self.load()
+            if trigger.claimed_at is not None or not self._prompt_current_unlocked(trigger):
+                return None
+            moment = to_utc(now)
+            claimed = trigger.model_copy(update={"claimed_at": moment, "updated_at": moment})
+            self._triggers[trigger.id] = claimed
+            self._write_triggers_unlocked()
+            return claimed
+
+    def prompt_current(self, trigger: TriggerRecord) -> bool:
+        with self._lock:
+            self.load()
+            return trigger.claimed_at is not None and self._prompt_current_unlocked(trigger)
+
+    @contextmanager
+    def guard_prompt_commit(self, trigger: TriggerRecord) -> Iterator[None]:
+        """与暂停、撤销、改配置用同一把锁；仅容纳同步复检和一次替换，禁止 await。"""
+        with self._lock:
+            if not self.prompt_current(trigger):
+                raise PermissionError("定时触发已失效，未提交文件")
+            yield
+
+    def bind_prompt_target(self, claim: TriggerRecord, target: str) -> TriggerRecord | None:
+        """在任何模型调用前持久固定实际收件者。只有原认领能绑定，不能重绑。"""
+        with self._lock:
+            self.load()
+            if (
+                not target
+                or claim.claimed_at is None
+                or claim.delivery_session_id is not None
+                or not self._prompt_current_unlocked(claim)
+                or (
+                    claim.payload.get("new_session") is not True
+                    and target != claim.payload.get("session_id")
+                )
+            ):
+                return None
+            bound = claim.model_copy(update={"delivery_session_id": target})
+            self._triggers[claim.id] = bound
+            self._write_triggers_unlocked()
+            return bound
 
     def transition_trigger(
         self,
@@ -579,6 +717,7 @@ class SchedulerStore:
         *,
         now: datetime,
         detail: str | None = None,
+        claim: TriggerRecord | None = None,
     ) -> TriggerRecord:
         """把 `PENDING` 触发记录一次性转为终态（确认/跳过/取消/异常）。
 
@@ -594,6 +733,21 @@ class SchedulerStore:
                 raise KeyError(trigger_id)
             if trigger.status is not TriggerStatus.PENDING:
                 raise ValueError(f"trigger {trigger_id} is already terminal ({trigger.status})")
+            # 消费者收到的是绑定前的完整认领。只允许上面一次性追加的目标字段不同。
+            if (
+                claim is not None
+                and claim.delivery_session_id is None
+                and trigger.delivery_session_id
+            ):
+                claim = claim.model_copy(
+                    update={"delivery_session_id": trigger.delivery_session_id}
+                )
+            if (
+                trigger.delivery_uncertain
+                or claim is not None
+                or (trigger.is_prompt and new_status is TriggerStatus.PROCESSED)
+            ) and (claim != trigger or trigger.claimed_at is None):
+                raise ValueError("prompt delivery claim missing or stale")
             moment = to_utc(now)
             updated = trigger.model_copy(
                 update={
@@ -606,7 +760,8 @@ class SchedulerStore:
             self._triggers[trigger_id] = updated
             self._prune_unlocked(moment)
             self._write_triggers_unlocked()
-            return self._triggers[trigger_id]
+            # 较早实例晚结算时，可能刚好已落入裁剪区间。
+            return updated
 
     def confirm_trigger(
         self, trigger_id: str, *, now: datetime, detail: str | None = None
@@ -682,7 +837,11 @@ class SchedulerStore:
     ) -> int:
         changed = 0
         for trigger in list(self._triggers.values()):
-            if trigger.status is not TriggerStatus.PENDING or not matches(trigger):
+            if (
+                trigger.status is not TriggerStatus.PENDING
+                or trigger.delivery_uncertain
+                or not matches(trigger)
+            ):
                 continue
             self._triggers[trigger.id] = trigger.model_copy(
                 update={
@@ -693,13 +852,15 @@ class SchedulerStore:
                 }
             )
             changed += 1
+        if changed:
+            self._prune_unlocked(now)
         return changed
 
     def _prune_unlocked(self, now: datetime) -> None:
         """有界保留：待处理按调度定义/规则限流，终态历史按全局上限淘汰最旧。"""
         pending_by_schedule: dict[str, list[TriggerRecord]] = {}
         for trigger in self._triggers.values():
-            if trigger.status is TriggerStatus.PENDING:
+            if trigger.status is TriggerStatus.PENDING and not trigger.delivery_uncertain:
                 if trigger.origin is TriggerOrigin.EVENT:
                     group = f"rule:{trigger.rule_id}"
                 else:

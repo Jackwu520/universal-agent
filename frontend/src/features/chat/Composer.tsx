@@ -1,4 +1,4 @@
-import { useCallback, useEffect, useImperativeHandle, useMemo, useRef, useState, type Ref } from 'react'
+import { useCallback, useEffect, useImperativeHandle, useMemo, useRef, useState, useSyncExternalStore, type Ref } from 'react'
 
 import { Robot } from '../../avatar/Robot'
 import { AvatarStage, type AvatarMood } from '../../avatar/AvatarStage'
@@ -7,7 +7,6 @@ import { api } from '../../core/api/client'
 import type {
   AgentCard,
   AttachmentRef,
-  AttachmentUploadResult,
   GroupRouting,
   ModelsView,
   PermissionMode,
@@ -18,6 +17,10 @@ import { createMicCapture, fetchVoiceStatus, VoiceStream } from '../../core/voic
 import { Icon } from '../../shared/Icon'
 import { useClickOutside, useEscape } from '../../shared/useDismiss'
 import { PermissionPicker } from './PermissionPicker'
+import { useChatAttachments } from './useChatAttachments'
+import { EMPTY_TEXT_DRAFT, TextDrafts } from './textDrafts'
+
+const subscribeToNoDraft = () => () => undefined
 import {
   BUILTIN_COMMANDS,
   filterPalette,
@@ -36,7 +39,7 @@ interface ComposerProps {
   project?: string | null
   onProject?: () => void
   models?: ModelsView | null
-  drafts?: Map<string | null, string>
+  drafts?: TextDrafts
   onConfigureModel?: () => void
   onBrowse?: () => void
   onCollaborate?: () => void
@@ -55,9 +58,10 @@ interface ComposerProps {
   /** 出错时点角色：顺手清掉错误条。 */
   onFishPoke?: () => void
   onPermissionChange: (mode: PermissionMode) => void
-  onSend: (text: string, attachments: AttachmentRef[]) => void
+  /** Resolves on receipt, not generation completion; false means unconfirmed (never auto-retry). */
+  onSend: (text: string, attachments: AttachmentRef[]) => void | boolean | Promise<void | boolean>
   /** 运行中追加指令：走 `POST /sessions/{id}/steer`，下一个 step 边界进上下文。 */
-  onSteer: (text: string) => void
+  onSteer: (text: string) => void | boolean | Promise<void | boolean>
   onStop: () => void
   /** 当前会话 id；有会话才能上传附件（字节落盘到该会话 name 下）。 */
   sessionId: string | null
@@ -84,43 +88,6 @@ interface VoiceSession {
 }
 
 type VoicePhase = 'idle' | 'recording' | 'finishing'
-
-/** 输入框里的一枚附件：上传中 / 已就绪 / 失败三态。 */
-interface PendingAttachment {
-  key: string
-  name: string
-  mime: string
-  status: 'uploading' | 'ready' | 'error'
-  ref?: AttachmentRef
-  error?: string
-}
-
-// 前端先按扩展名做一次快速判断，给出即时提示；后端仍会独立白名单校验。
-const TEXT_EXT = /\.(txt|md|markdown|csv|json|jsonl|log|py|js|jsx|ts|tsx|java|c|cpp|h|hpp|go|rs|rb|php|sh|sql|yaml|yml|toml|ini|xml|html|css)$/i
-const DOC_EXT = /\.(pdf|docx|xlsx|xls)$/i
-const IMAGE_EXT = /\.(png|jpe?g|webp|gif|bmp)$/i
-const SUPPORTED = new RegExp(
-  `(${TEXT_EXT.source.slice(1, -1)}|${DOC_EXT.source.slice(1, -1)}|${IMAGE_EXT.source.slice(1, -1)})$`,
-  'i',
-)
-
-function fileBase64(file: File): Promise<string> {
-  return new Promise((resolve, reject) => {
-    const reader = new FileReader()
-    reader.onload = () => {
-      const result = reader.result as string
-      resolve(result.slice(result.indexOf(',') + 1))
-    }
-    reader.onerror = () => reject(new Error('读取文件失败'))
-    reader.readAsDataURL(file)
-  })
-}
-
-let attachmentSeq = 0
-function nextKey(): string {
-  attachmentSeq += 1
-  return `att-${Date.now()}-${attachmentSeq}`
-}
 
 /**
  * 输入台。空闲时 Enter 发送 / Shift+Enter 换行；运行中不锁输入框——
@@ -165,7 +132,30 @@ export function Composer({
   onToggleGroup,
   groupExpanded,
 }: ComposerProps) {
-  const [text, setText] = useState(() => drafts?.get(sessionId) ?? '')
+  const [localText, setLocalText] = useState('')
+  const localEditVersion = useRef(0)
+  const draft = useSyncExternalStore(
+    drafts?.subscribe ?? subscribeToNoDraft,
+    () => drafts?.snapshot(sessionId) ?? EMPTY_TEXT_DRAFT,
+  )
+  const text = drafts ? draft.text : localText
+  const setText = useCallback((next: string | ((value: string) => string)) => {
+    if (drafts) {
+      const value = drafts.snapshot(sessionId).text
+      drafts.set(sessionId, typeof next === 'function' ? next(value) : next)
+    } else {
+      localEditVersion.current += 1
+      setLocalText(next)
+    }
+  }, [drafts, sessionId])
+  const [localSending, setLocalSending] = useState(false)
+  const sendingRef = useRef(false)
+  const sendPending = drafts ? Boolean(draft.pending) : localSending
+  const mounted = useRef(false)
+  useEffect(() => {
+    mounted.current = true
+    return () => { mounted.current = false }
+  }, [])
   const [quotaOpen, setQuotaOpen] = useState(false)
   const [localCatalog, setCatalog] = useState<ModelsView | null>(null)
   const catalog = models === undefined ? localCatalog : models
@@ -175,9 +165,10 @@ export function Composer({
   const [agentOpen, setAgentOpen] = useState(false)
   const [agentBusy, setAgentBusy] = useState(false)
   const agentRef = useRef<HTMLDivElement>(null)
-  const [attachments, setAttachments] = useState<PendingAttachment[]>([])
   const [dragOver, setDragOver] = useState(false)
   const [notice, setNotice] = useState('')
+  const { attachments, addFiles, removeAttachment, clearSent, readyRefs, readyKeys, uploading } =
+    useChatAttachments(sessionId, setNotice)
   const [voiceReady, setVoiceReady] = useState(false)
   const [voicePhase, setVoicePhase] = useState<VoicePhase>('idle')
   const [partial, setPartial] = useState('')
@@ -190,11 +181,11 @@ export function Composer({
       input.focus()
       input.setSelectionRange(input.value.length, input.value.length)
     })
-  }, [])
+  }, [setText])
   useImperativeHandle(promptRef, () => (prompt: string) => {
     setText(draft => draft.trim() ? draft + '\n' + prompt : prompt)
     ref.current?.focus()
-  }, [])
+  }, [setText])
   const [moreOpen, setMoreOpen] = useState(false)
   const moreRef = useRef<HTMLDivElement>(null)
   const closeMore = useCallback(() => setMoreOpen(false), [])
@@ -221,12 +212,51 @@ export function Composer({
     }
   }, [models])
 
-  // 工作台按会话挂载输入框。只在内存里保留文字，附件和录音随旧会话卸载。
-  useEffect(() => {
-    if (!drafts) return
-    if (text) drafts.set(sessionId, text)
-    else drafts.delete(sessionId)
-  }, [drafts, sessionId, text])
+  // Text lives in the existing in-memory draft source. Attachments/recording remain
+  // local to this mounted session; a send receipt must not clear later edits/uploads.
+  const deliver = useCallback(async (
+    value: string,
+    refs: AttachmentRef[],
+    attachmentKeys: string[] = [],
+    voice = false,
+    steer = false,
+  ) => {
+    if (sendingRef.current || drafts?.snapshot(sessionId).pending) {
+      if (voice) setText(previous => previous ? `${previous}\n${value}` : value)
+      return
+    }
+    const submission = drafts?.beginSend(sessionId, {
+      clearText: !voice,
+      rejectedText: voice ? value : undefined,
+    })
+    if (drafts && !submission) return
+    const version = localEditVersion.current
+    sendingRef.current = true
+    setLocalSending(true)
+    setNotice('')
+    let accepted = false
+    let failure = ''
+    try {
+      accepted = (await (steer ? onSteer(value) : onSend(value, refs))) !== false
+    } catch (err) {
+      failure = err instanceof Error ? err.message : String(err)
+    } finally {
+      // The store can follow a home->session move, even if this composer unmounted.
+      if (drafts && submission) drafts.finishSend(submission, accepted)
+      else if (mounted.current) {
+        if (accepted && !voice && localEditVersion.current === version) setText('')
+        if (!accepted && voice) setText(previous => previous ? `${previous}\n${value}` : value)
+      }
+      if (mounted.current) {
+        if (accepted) clearSent(attachmentKeys)
+        if (!accepted) {
+          setNotice(`发送未确认${failure ? `：${failure}` : ''}。草稿与附件已保留，请先核对会话记录，勿重复发送。`)
+        }
+        setLocalSending(false)
+      }
+      sendingRef.current = false
+    }
+  }, [drafts, sessionId, onSend, onSteer, setText, clearSent])
 
   // 点菜单外面收起模型下拉 / 智能体下拉。
   const closeModel = useCallback(() => setModelOpen(false), [])
@@ -237,10 +267,10 @@ export function Composer({
   const voiceGen = useRef(0)
   const finalTimer = useRef<number | null>(null)
   // 识别回调可能晚于发起录音时的那次渲染：始终用最新的 props 决定「发送还是插话」。
-  const liveRef = useRef({ streaming, onSend, onSteer })
+  const liveRef = useRef({ streaming, deliver, sendPending, setText })
   useEffect(() => {
-    liveRef.current = { streaming, onSend, onSteer }
-  }, [streaming, onSend, onSteer])
+    liveRef.current = { streaming, deliver, sendPending, setText }
+  }, [streaming, deliver, sendPending, setText])
 
   // 高度跟着内容长，但到上限就内部滚动，避免输入框把对话区顶没。
   useEffect(() => {
@@ -298,7 +328,7 @@ export function Composer({
       const end = item.insert.length
       node.setSelectionRange(end, end)
     })
-  }, [])
+  }, [setText])
 
   // 语音能力探测：只有后端明确 enabled 且 available 才露出语音按钮，否则不影响现有界面。
   useEffect(() => {
@@ -397,13 +427,15 @@ export function Composer({
     }
     setNotice('')
     const live = liveRef.current
-    if (live.streaming) {
-      if (!group) live.onSteer(value)
-    } else live.onSend(value, [])
+    if (live.sendPending) {
+      live.setText(previous => previous ? `${previous}\n${value}` : value)
+    } else if (live.streaming) {
+      if (!group) void live.deliver(value, [], [], true, true)
+    } else void live.deliver(value, [], [], true)
   }
 
   const startVoice = async () => {
-    if (!voiceReady || disabled || voicePhase !== 'idle' || voiceRef.current) return
+    if (!voiceReady || disabled || sendPending || voicePhase !== 'idle' || voiceRef.current) return
     stopAnnounce()
     setNotice('')
     setPartial('')
@@ -477,73 +509,6 @@ export function Composer({
     onStop()
   }
 
-  const addFiles = useCallback(
-    (files: File[]) => {
-      if (!files.length) return
-      if (!sessionId) {
-        setNotice('请先选择一个会话，再上传附件')
-        return
-      }
-      const accepted: File[] = []
-      const rejected: string[] = []
-      for (const file of files) {
-        if (SUPPORTED.test(file.name)) accepted.push(file)
-        else rejected.push(file.name)
-      }
-      if (rejected.length) {
-        setNotice(`不支持的格式：${rejected.join('、')}。支持：TXT/MD/PDF/Word/Excel/CSV/JSON/源码/图片`)
-      } else {
-        setNotice('')
-      }
-      const pending: PendingAttachment[] = accepted.map((file) => ({
-        key: nextKey(),
-        name: file.name,
-        mime: file.type || 'application/octet-stream',
-        status: 'uploading',
-      }))
-      setAttachments((prev) => [...prev, ...pending])
-      accepted.forEach(async (file, i) => {
-        const key = pending[i].key
-        try {
-          const dataBase64 = await fileBase64(file)
-          const result: AttachmentUploadResult = await api.uploadAttachment(sessionId, {
-            name: file.name,
-            mime: file.type || 'application/octet-stream',
-            dataBase64,
-          })
-          const ref_: AttachmentRef = {
-            attachment_id: result.attachment_id,
-            name: result.name,
-            mime: result.mime,
-            category: result.category,
-            text_path: result.text_path,
-            workspace_path: result.workspace_path,
-          }
-          setAttachments((prev) =>
-            prev.map((a) => (a.key === key ? { ...a, status: 'ready', ref: ref_ } : a)),
-          )
-        } catch (err) {
-          const message = err instanceof Error ? err.message : String(err)
-          setAttachments((prev) =>
-            prev.map((a) =>
-              a.key === key ? { ...a, status: 'error', error: message } : a,
-            ),
-          )
-        }
-      })
-    },
-    [sessionId],
-  )
-
-  const removeAttachment = useCallback((key: string) => {
-    setAttachments((prev) => prev.filter((a) => a.key !== key))
-  }, [])
-
-  const readyRefs = attachments
-    .filter((a) => a.status === 'ready' && a.ref)
-    .map((a) => a.ref as AttachmentRef)
-  const uploading = attachments.some((a) => a.status === 'uploading')
-
   // 当前会话生效的模型：会话有绑定用绑定的，没有跟随默认模型。
   const modelOptions = catalog?.models ?? []
   const defaultModel = modelOptions.find((item) => item.is_default) ?? null
@@ -607,19 +572,23 @@ export function Composer({
 
   const submit = () => {
     const value = text.trim()
-    if ((!value && !readyRefs.length) || disabled || uploading) return
+    if (attachments.some(item => item.status === 'error')) {
+      setNotice('部分附件上传失败，请移除失败项后重新上传或仅发送文字。')
+      return
+    }
+    if (readyRefs.length && (external || group || streaming)) {
+      setNotice(streaming ? '插话不支持附件，请等待本轮结束或移除附件。' : '当前会话不支持传递附件，请移除附件后再发送。')
+      return
+    }
+    if ((!value && !readyRefs.length) || disabled || uploading || sendPending || sendingRef.current) return
     stopAnnounce()
     if (streaming) {
       // 外部智能体与群聊运行中不支持插话：等本轮结束或先点停止/暂停。
       if (external || group) return
-      onSteer(value || '（附件）')
-      setText('')
+      void deliver(value || '（附件）', [], [], false, true)
       return
     }
-    onSend(value || '请分析我上传的附件', readyRefs)
-    setText('')
-    setAttachments([])
-    setNotice('')
+    void deliver(value || '请分析我上传的附件', readyRefs, readyKeys)
   }
 
   const sendActions = (
@@ -632,7 +601,7 @@ export function Composer({
             if (voicePhase === 'idle') void startVoice()
             else if (voicePhase === 'recording') finishVoice()
           }}
-          disabled={disabled || voicePhase === 'finishing'}
+          disabled={disabled || sendPending || voicePhase === 'finishing'}
           aria-label={
             voicePhase === 'recording'
               ? '结束语音输入'
@@ -666,6 +635,7 @@ export function Composer({
               className="composer__steer"
               onClick={submit}
               type="button"
+              disabled={sendPending}
               aria-label="发送插话"
               title="插话：下一个 step 边界进入上下文"
             >
@@ -702,6 +672,7 @@ export function Composer({
               className="composer__steer"
               onClick={submit}
               type="button"
+              disabled={sendPending}
               aria-label="发送插话"
               title="插话：下一个 step 边界进入上下文"
             >
@@ -718,7 +689,7 @@ export function Composer({
         <button
           className="composer__send"
           onClick={submit}
-          disabled={(!text.trim() && !readyRefs.length) || disabled || uploading}
+          disabled={(!text.trim() && !readyRefs.length) || disabled || uploading || sendPending}
           type="button"
           aria-label="发送"
           title="发送（Enter）"
@@ -792,7 +763,7 @@ export function Composer({
                   <Icon name="paperclip" size={12} />
                   <span className="composer__chip-name">{a.name}</span>
                   {a.status === 'uploading' && <span className="composer__chip-state">上传中…</span>}
-                  {a.status === 'error' && <span className="composer__chip-state">失败</span>}
+                  {a.status === 'error' && <span role="alert" className="composer__chip-state">失败：{a.error}</span>}
                   <button
                     type="button"
                     className="composer__chip-remove"

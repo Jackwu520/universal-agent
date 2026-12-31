@@ -250,18 +250,60 @@ def _mount_ui(api: FastAPI, ui_dir: Path | None, admin_token: str = "") -> None:
         return FileResponse(index, headers=no_store)
 
 
-def _resolve_in_workspace(workspace: Workspace, path: str) -> Path:
+def _private_paths(runtime: Runtime, workspace: Workspace) -> tuple[Path, ...]:
+    """文件树与直接预览执行相同限制。个人目录、受管副本可在数据根下独立授权。"""
+    root = workspace.root
+    settings = runtime.settings
+    data = settings.data_dir.resolve()
+    protected = [settings.attachments_for(root), settings.memory_file, settings.skills_dir]
+    for item in (settings.env_file, settings.connectors_file, settings.mcp_servers_file):
+        if item is not None:
+            protected.append(item)
+    if root != runtime.personal_workspace and not (
+        runtime.worktrees and root in runtime.worktrees.managed_roots()
+    ):
+        protected.append(data)
+    return tuple(item.resolve() for item in protected)
+
+
+def _resolve_in_workspace(workspace: Workspace, path: str, private: tuple[Path, ...]) -> Path:
     try:
-        return workspace.resolve(path)
-    except (ExecError, OSError) as exc:
-        raise HTTPException(status_code=400, detail=str(exc)) from exc
+        target = workspace.resolve(path)
+        parts = target.relative_to(workspace.root).parts
+    except (ExecError, OSError, RuntimeError, ValueError) as exc:
+        raise HTTPException(status_code=400, detail="文件路径无效或超出工作区") from exc
+    if any(
+        part.casefold() in {".ua", ".git", ".env"} or part.casefold().startswith(".env.")
+        for part in parts
+    ) or any(target.is_relative_to(item) for item in private):
+        raise HTTPException(403, detail="运行数据、配置或附件不能通过项目文件接口访问")
+    return target
+
+
+def resource_root_allowed(runtime: Runtime, root: Path, session_id: str | None) -> bool:
+    """任务与会话文件共用真实根及工作树归属规则；不切换当前执行目录。"""
+    try:
+        if not root.is_absolute() or not runtime.workspace_accessible(root):
+            return False
+        route = runtime.worktrees.git_route(root) if runtime.worktrees is not None else None
+        return route is None or route[0] == session_id
+    except (OSError, ValueError, RuntimeError):
+        return False
+
+
+def bound_workspace_root(runtime: Runtime, log: Any) -> Path:
+    """会话文件与附件使用已登记的真实目录，隐藏候选不会撤销已有绑定。"""
+    if not getattr(log.meta, "cwd", None) and not getattr(log.meta, "personal", False):
+        raise HTTPException(403, detail="会话工作区未确认，请先挂载")
+    root = session_workspace(log, runtime)
+    if root is None or not resource_root_allowed(runtime, root, log.meta.session_id):
+        raise HTTPException(403, detail="会话工作区已失效或不属于当前会话，请检查挂载")
+    return root
 
 
 def _view_workspace(runtime: Runtime, root: str | None) -> Workspace:
     """只读视图的工作区根：传 root 时必须在允许列表内，绝不借查看文件读越权目录。"""
-    if not root:
-        return runtime.execution.workspace
-    candidate = Path(root).expanduser().resolve()
+    candidate = Path(root).expanduser().resolve() if root else runtime.execution.workspace.root
     allowed = {Path(item["path"]).resolve() for item in runtime.workspace_options()}
     personal = getattr(runtime, "personal_workspace", None)
     if personal is not None:
@@ -269,8 +311,9 @@ def _view_workspace(runtime: Runtime, root: str | None) -> Workspace:
     worktrees = getattr(runtime, "worktrees", None)
     if worktrees is not None:
         allowed |= worktrees.managed_roots()
-    if candidate not in allowed or not candidate.is_dir():
+    if candidate not in allowed or not runtime.workspace_accessible(candidate):
         raise HTTPException(status_code=400, detail="workspace root not allowed")
+    # 快照而非可切换的全局对象；读文件跨 await 时不得跟着别的会话换根。
     return Workspace(candidate)
 
 
@@ -284,14 +327,17 @@ def _require_loopback_client(request: Request) -> None:
 
 
 def _set_admin_cookie(response: Response, token: str, request: Request) -> None:
-    """只在可信初始化入口下发管理 cookie。
+    """只在可信初始化入口下发独立设备 cookie，不传控制令牌。
 
     HttpOnly + SameSite=strict 保持不变；Secure 只在 https 请求下设置——本机 http
     部署若加 Secure，浏览器不会存，前端管理请求会全部 403。
     """
+    response.headers["Cache-Control"] = "no-store"
+    response.headers["Referrer-Policy"] = "no-referrer"
     response.set_cookie(
         ADMIN_COOKIE_NAME,
         token,
+        max_age=30 * 24 * 60 * 60,
         httponly=True,
         samesite="strict",
         path="/",

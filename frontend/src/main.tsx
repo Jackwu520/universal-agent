@@ -3,6 +3,7 @@ import { Component, StrictMode, type ErrorInfo, type ReactNode } from 'react'
 import { createRoot } from 'react-dom/client'
 
 import App from './app/App'
+import { AuthBoundary } from './features/auth/AuthPanel'
 import './styles/index.css'
 
 // 白屏守卫：没有错误边界时，任何一次渲染异常都会让整个根节点卸载，
@@ -113,7 +114,7 @@ if (new URLSearchParams(location.search).get('reset') === '1') {
 createRoot(document.getElementById('root')!).render(
   <StrictMode>
     <ErrorBoundary>
-      <RobotEntrance><App /></RobotEntrance>
+      <AuthBoundary><RobotEntrance><App /></RobotEntrance></AuthBoundary>
     </ErrorBoundary>
   </StrictMode>,
 )

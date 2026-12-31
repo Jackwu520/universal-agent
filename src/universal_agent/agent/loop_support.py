@@ -495,7 +495,11 @@ class AgentSupport:
         `ask` 只记日志；取消/过期不调用本函数（不默认提炼）。候选必须经来源校验，
         这里只提供任务记录与可引用的原始事件 seq，不直接写长期记忆。
         """
-        if not self._config.context_2_0 or self._watcher is None:
+        if (
+            not self._config.context_2_0
+            or self._watcher is None
+            or self._services.get("scheduled_prompt")
+        ):
             return False
         try:
             from universal_agent.experience.origin import (

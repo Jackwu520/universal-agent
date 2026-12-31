@@ -1,4 +1,4 @@
-import { useCallback, useEffect, useMemo, useReducer, useRef, useState } from 'react'
+import { useCallback, useEffect, useLayoutEffect, useMemo, useReducer, useRef, useState } from 'react'
 import type { CSSProperties } from 'react'
 
 import type { AvatarMood } from '../avatar/AvatarStage'
@@ -6,27 +6,21 @@ import { ApiError, api, errorText } from '../core/api/client'
 import { streamTurn } from '../core/api/stream'
 import type {
   AgentHubView,
-  ApprovalRequest,
   AttachmentRef,
   Goal,
   GroupRouting,
   GroupState,
   Metrics,
   ModelsView,
-  NoticeHistoryView,
   NoticePayload,
-  PendingQuestion,
-  PermissionMode,
   RuntimeInfo,
   SessionDetail,
-  SessionMeta,
   SettingsView,
   StreamFrame,
   TaskProjection,
   Todo,
   Usage,
 } from '../core/contracts/types'
-import { approvalMetaFromEvents, enrichApprovals } from '../core/state/approval'
 import { chatReducer, emptyChat, emptyUsage, noticeHint, timelineOf } from '../core/state/chat'
 import { goalFromFrame } from '../core/state/goal'
 import { todosFromFrame } from '../core/state/todo'
@@ -42,9 +36,12 @@ import {
 } from '../core/state/theme'
 import { announceAnswer, stopAnnounce } from '../core/voice/announcer'
 import { AgentHubDialog } from '../features/agents/AgentHubDialog'
-import { ApprovalDialog } from '../features/chat/ApprovalDialog'
+import { isRecordApproval } from '../core/state/approval'
+import { ApprovalCenter, ApprovalDialog } from '../features/chat/ApprovalDialog'
 import { AskUserDialog } from '../features/chat/AskUserDialog'
 import { Composer } from '../features/chat/Composer'
+import { TextDrafts } from '../features/chat/textDrafts'
+import { useOwner } from '../features/auth/ownerContext'
 import { ContextUsage } from '../features/chat/ContextUsage'
 import { GoalBar } from '../features/chat/GoalBar'
 import { GoalEditor } from '../features/chat/GoalEditor'
@@ -76,10 +73,6 @@ import { OPEN_FILE_EVENT } from '../shared/bus'
 import { Icon } from '../shared/Icon'
 import {
   broadcastSessionsChanged,
-  lastPermission,
-  readBrowseFromUrl,
-  readFileFromUrl,
-  readPermission,
   readSettingsTab,
   readView,
   setUrlParams,
@@ -87,6 +80,10 @@ import {
   type View,
 } from './urlState'
 import { useNotices } from './useNotices'
+import { useNotificationInbox } from './useNotificationInbox'
+import { useSessionList } from './useSessionList'
+import { useSessionPrompts, type SessionSelection } from './useSessionPrompts'
+import { useWorkspacePanels } from './useWorkspacePanels'
 
 const PROMPTS = [
   ['整理项目文档', '阅读当前项目的 README，整理一份快速上手指南。', 'file'],
@@ -95,7 +92,6 @@ const PROMPTS = [
 ] as const
 
 const INSPECTOR_KEY = 'ua.inspector.open'
-const TERMINAL_KEY = 'ua.terminal.open'
 // 中间代码工作区与右侧智能体之间的分隔：宽度记在本地，默认给智能体 460px。
 const AGENT_WIDTH_KEY = 'ua.agent.pane.width'
 const AGENT_WIDTH_DEFAULT = 460
@@ -149,15 +145,6 @@ function defaultInspectorOpen(): boolean {
   }
 }
 
-function defaultTerminalOpen(): boolean {
-  // 底部终端面板默认收起，展开过才记住；每次展开是一次新终端会话。
-  try {
-    return localStorage.getItem(TERMINAL_KEY) === '1'
-  } catch {
-    return false
-  }
-}
-
 function readAgentWidth(): number {
   try {
     const raw = Number(localStorage.getItem(AGENT_WIDTH_KEY))
@@ -176,26 +163,15 @@ const VIEW_TITLES: Record<Exclude<View, 'chat'>, string> = {
   settings: '系统设置',
 }
 
-/**
- * B4(12-03)：审批提交失败是否属于“结果不确定”。
- * 连不上后端（status=0）、超时/网关错误与 5xx 时请求可能已到达并已生效，必须重新
- * 查询权威审批状态；明确 4xx 则本次提交被后端拒绝，保持原状态等待重试。
- */
-function isUncertainDecisionError(err: unknown): boolean {
-  if (!(err instanceof ApiError)) return true
-  return err.status === 0 || err.status === 408 || err.status === 504 || err.status >= 500
-}
-
 export default function App() {
-  const [sessions, setSessions] = useState<SessionMeta[]>([])
-  const [currentId, setSessionId] = useState<string | null>(null)
+  const owner = useOwner()
+  const [error, setError] = useState<string | null>(null)
+  const { sessions, setSessions, sessionsLoaded, refreshSessions, invalidateList } = useSessionList(setError)
+  const [selection, setSelection] = useState<SessionSelection | null>(null)
+  const currentId = selection?.id ?? null
   // 切换时立即使旧请求失效，不等下一次渲染。
   const currentIdRef = useRef<string | null>(null)
-  const setCurrentId = useCallback((id: string | null) => {
-    currentIdRef.current = id
-    setSessionId(id)
-  }, [])
-  const [drafts] = useState(() => new Map<string | null, string>())
+  const [drafts] = useState(() => owner?.drafts ?? new TextDrafts())
   const [chat, dispatch] = useReducer(chatReducer, emptyChat)
   const [processChoices, setProcessChoices] = useState<
     Record<string, { running: boolean; expanded: boolean }>
@@ -211,29 +187,8 @@ export default function App() {
   // 靠 `/sessions/{id}/status` 探测出来，界面照常显示"正在执行"并继续刷新步骤。
   const [remoteRunning, setRemoteRunning] = useState(false)
   const remoteRunningRef = useRef(false)
-  const [approvals, setApprovals] = useState<ApprovalRequest[]>([])
-  // P1-B：`ask_user` 的待答问题（轮询 `/sessions/{id}/questions`；与审批分表）。
-  const [questions, setQuestions] = useState<PendingQuestion[]>([])
-  // 用户点了「稍后回答」的问题：隐藏该条弹窗，但问题仍待答（轮询继续保留它）。
-  const [dismissedQuestionId, setDismissedQuestionId] = useState<string | null>(null)
-  // tool_call_id → must_confirm：来自会话事件 approval/asked（/approvals 路由暂不含该字段）。
-  const approvalMetaRef = useRef<Map<string, boolean>>(new Map())
-  // B4(12-03)：正在提交中的审批（`sessionId:tool_call_id`），防止重复点击/轮询并发重发。
-  const decideInFlightRef = useRef<Set<string>>(new Set())
-  // B4/R4：审批状态修订号——本地任何"已确认的审批结果"都递增它，用于拒绝迟到的
-  // 旧轮询/旧重查快照把已处理的审批重新写回；pollSeq 防止旧轮询响应覆盖新轮询。
-  const approvalRevisionRef = useRef(0)
-  const approvalPollSeqRef = useRef(0)
-  const reconcileSeqRef = useRef(0)
-  const [error, setError] = useState<string | null>(null)
   // 阿墨的完成动作持续约 4 秒。
   const [doneUntil, setDoneUntil] = useState(0)
-  // 中间代码工作区：默认收起，右键左侧工作区分组 › 查看文件（或页眉文件按钮）才展开；
-  // 展开后预览的文件路径（null = 浏览工作区目录树）。带 ?file= / ?browse=1 深链时直接展开。
-  const [codeOpen, setCodeOpen] = useState<boolean>(
-    () => readBrowseFromUrl() || readFileFromUrl() !== null,
-  )
-  const [filePath, setFilePath] = useState<string | null>(readFileFromUrl)
   // 中间代码工作区与右侧智能体之间的分隔：可拖动，右侧智能体列宽度记在本地。
   const [agentWidth, setAgentWidth] = useState(readAgentWidth)
   const [splitDragging, setSplitDragging] = useState(false)
@@ -242,29 +197,43 @@ export default function App() {
   const splitDragRef = useRef<{ startX: number; startWidth: number; max: number } | null>(null)
   // 右侧检视面板（模型输入 / 运行 / 文件）：收展不再影响中间代码区。
   const [inspectorOpen, setInspectorOpen] = useState(defaultInspectorOpen)
-  // 底部终端面板（PyCharm 式底部工具窗）：默认收起，状态记在本地。
-  const [editorTerminalOpen, setEditorTerminalOpen] = useState(false)
-  const toggleEditorTerminal = useCallback(() => setEditorTerminalOpen(open => !open), [])
-  const [terminalOpen, setTerminalOpen] = useState(defaultTerminalOpen)
-  const [taskFocus, setTaskFocus] = useState<string>()
+  const [taskFocus, setTaskFocus] = useState<{ id: string; visit: number }>()
   const [suggestions, setSuggestions] = useState(() => enabled('suggestions'))
   const [greeting, setGreeting] = useState(0)
   const promptRef = useRef<((prompt: string) => void) | null>(null)
   const [settingsTab, setSettingsTab] = useState<SettingsTab>(() => readSettingsTab() ?? 'look')
   // 外观：皮肤 × 明暗模式 × 角色开关 × 动效（角色与主题解耦）。
   const [appearance, setAppearance] = useState<AppearanceConfig>(readAppearance)
-  const [permission, setPermission] = useState<PermissionMode>(readPermission)
   const [view, setView] = useState<View>(readView)
+  const [teamHome, setTeamHome] = useState(false)
+  const [monitor, setMonitor] = useState<'side'|'full'|null>(null)
   // 工作区切换时自增：文件抽屉里的目录树与文件缓存按工作区失效，换 key 强制重挂载。
   const [workspaceKey, setWorkspaceKey] = useState(0)
-  // 右键侧栏工作区分组「查看文件」时锁定目标根目录，避免显示全局当前工作区。
-  const [browseRoot, setBrowseRoot] = useState<string | null>(null)
   const [workspacePath, setWorkspacePath] = useState<string | null>(null)
+  const workspacePathRef = useRef<string | null>(null)
+  const workspaceRequestRef = useRef(0)
+  const currentMeta = useMemo(
+    () => sessions.find((item) => item.session_id === currentId) ?? null,
+    [sessions, currentId],
+  )
   const [settingsView, setSettingsView] = useState<SettingsView | null>(null)
   // 模型档案（models.json）：页眉上下文窗口按「当前会话绑定的模型」取值，而不是一律读默认模型。
   const [modelsView, setModelsView] = useState<ModelsView | null>(null)
   // 窄屏下侧边栏是抽屉：默认收起，选中会话或点遮罩后自动关闭。
   const [navOpen, setNavOpen] = useState(false)
+  const showWorkspace = useCallback(() => {
+    setNavOpen(false)
+    setTeamHome(false)
+    setMonitor(null)
+    setView('chat')
+  }, [])
+  const {
+    codeOpen, filePath, browseRoot, editorRoot, waitingForRoot, openFile, openBrowse, closeFile,
+    terminalContextKey, terminalOpen, editorTerminalOpen, toggleTerminal, toggleEditorTerminal, closeTerminals,
+  } = useWorkspacePanels({
+    currentId, currentIdRef, currentMeta, workspaceKey, workspacePath, showWorkspace,
+    active: view === 'chat' && !teamHome && monitor !== 'full',
+  })
   const [sidebarHidden, setSidebarHidden] = useState(false)
   const [expandedGroupId, setExpandedGroupId] = useState<string | null>(null)
   // 轻提示（通知 / 插话回执 / 重同步）与跨标签刷新计数。
@@ -272,22 +241,27 @@ export default function App() {
   const [refreshToken, setRefreshToken] = useState(0)
   const [resync, setResync] = useState('')
   const flashTimer = useRef<number | null>(null)
-  // FE-04：后端能力探测（/runtime/info）、后端通知历史（/notices/history）与审批推送触发的即时轮询。
-  const [runtimeInfo, setRuntimeInfo] = useState<RuntimeInfo | null>(null)
-  const [noticeHistory, setNoticeHistory] = useState<NoticeHistoryView | null>(null)
-  const [approvalPushTick, setApprovalPushTick] = useState(0)
-  // 后端挂起审批计数（来自 GET /sessions/{id}，只做展示）。
-  const [pendingApprovals, setPendingApprovals] = useState(0)
-  // 通知中心：本轮页面打开期间收到的通知（仅内存，不冒充后端的通知历史）。
+  // 本页实时动态不是持久通知；撤权时也必须销毁，不能在重新认证后回显。
   const [noticeLog, setNoticeLog] = useState<NoticeRecord[]>([])
   const noticeSeq = useRef(0)
+  const clearNoticeLog = useCallback(() => {
+    setNoticeLog([])
+    setFlash(null)
+  }, [])
+  // FE-04：后端能力探测（/runtime/info）、后端通知历史（/notices/history）与审批推送触发的即时轮询。
+  const [runtimeInfo, setRuntimeInfo] = useState<RuntimeInfo | null>(null)
+  const { inbox, history: noticeHistory, refreshNotices, retry: retryInbox, restricted, canReceiveNotice, markRead, ackHistory,
+    loading: inboxLoading, saving: inboxSaving, error: inboxError } = useNotificationInbox(clearNoticeLog)
+  const {
+    permission, preferredPermission, choosePermission,
+    approvals, approvalInbox, approvalCount, decide, legacyPhase, recheckLegacy, visibleQuestion, submitAnswers, dismissQuestion,
+    resetPrompts, seedPrompts, requestApprovalRefresh,
+  } = useSessionPrompts({ session: selection, streaming, setError })
   // 目标编辑器：用户侧创建/修订目标（真实走后端 /goal 与 /goal/acceptance）。
   const [goalEditor, setGoalEditor] = useState<
     null | { mode: 'create' } | { mode: 'amend'; goal: Goal }
   >(null)
   // 新建会话弹层：只建空白会话，工作区在会话顶部随时挂载。
-  const [teamHome, setTeamHome] = useState(false)
-  const [monitor, setMonitor] = useState<'side'|'full'|null>(null)
   const [preset,setPreset] = useState<Team>()
   const [newSessionKind, setNewSessionKind] = useState<'chat' | 'group' | null>(null)
   const [workspaceDialogOpen, setWorkspaceDialogOpen] = useState<boolean | 'new'>(false)
@@ -295,7 +269,7 @@ export default function App() {
     setNavOpen(false)
     setWorkspaceDialogOpen('new')
   }
-  const [editorDrafts] = useState(() => new Map<string, string>())
+  const [editorDrafts] = useState(() => owner?.editorDrafts ?? new Map<string, string>())
   useEffect(() => {
     const warn = (event: BeforeUnloadEvent) => {
       if (!editorDrafts.size) return
@@ -341,6 +315,8 @@ export default function App() {
         source: payload.source ?? '',
         at: Date.now(),
         hint: noticeHint(payload),
+        sessionId: payload.session_id,
+        taskId: payload.task_id,
         channel,
       }
       setNoticeLog((prev) => [...prev.slice(-49), record])
@@ -383,22 +359,29 @@ export default function App() {
       .settings()
       .then(setSettingsView)
       .catch(() => undefined)
+    const request = ++workspaceRequestRef.current
     api
       .workspaces()
-      .then((res) => setWorkspacePath(res.current))
+      .then((res) => {
+        if (request !== workspaceRequestRef.current) return
+        if (workspacePathRef.current !== res.current) closeTerminals()
+        workspacePathRef.current = res.current
+        setWorkspacePath(res.current)
+      })
       .catch(() => undefined)
     // 旧后端 / 测试替身可能没有 /models：拿不到就退回设置视图口径，不显示假数据。
     Promise.resolve()
       .then(() => api.models())
       .then((view) => setModelsView(view))
       .catch(() => undefined)
-  }, [])
+  }, [closeTerminals])
 
   useEffect(() => {
     if (view === 'chat' || view === 'settings' || inspectorOpen) void loadEnvironmentInfo()
   }, [inspectorOpen, view, loadEnvironmentInfo])
 
   const switchView = useCallback((next: View) => {
+    if (next !== 'chat') closeTerminals()
     setView(next)
     // 面板覆盖在同一工作台上。只有主动换工作区或关闭预览才清理文件。
     setNavOpen(false)
@@ -407,33 +390,7 @@ export default function App() {
       view: next === 'chat' ? null : next,
       ...(next === 'settings' ? {} : { settings: null }),
     })
-  }, [])
-
-  const openFile = useCallback(
-    (path: string, root: string | null = null) => {
-      setNavOpen(false)
-      setTeamHome(false)
-      setMonitor(null)
-      setBrowseRoot(root)
-      setView('chat')
-      setCodeOpen(true)
-      setFilePath(path === '.' ? null : path)
-      setUrlParams({ view: null, browse: path === '.' ? '1' : null, file: path === '.' ? null : path })
-    },
-    [],
-  )
-
-  const openBrowse = useCallback((root?: string | null) => {
-    openFile('.', root)
-  }, [openFile])
-
-  const closeFile = useCallback(() => {
-    setEditorTerminalOpen(false)
-    setCodeOpen(false)
-    setBrowseRoot(null)
-    setFilePath(null)
-    setUrlParams({ file: null, browse: null })
-  }, [])
+  }, [closeTerminals])
 
   // 分隔条拖拽：把右侧智能体列宽度限制在 [AGENT_WIDTH_MIN, 容器宽 - 代码区下限]。
   const applyAgentWidth = useCallback((next: number, max?: number) => {
@@ -518,18 +475,6 @@ export default function App() {
     })
   }, [])
 
-  const toggleTerminal = useCallback(() => {
-    setTerminalOpen((prev) => {
-      const next = !prev
-      try {
-        localStorage.setItem(TERMINAL_KEY, next ? '1' : '0')
-      } catch {
-        // ignore
-      }
-      return next
-    })
-  }, [])
-
   // 全局快捷键：Ctrl/⌘+K 聚焦会话搜索；Ctrl/⌘+\ 收展右侧检视面板；Ctrl/⌘+` 收展底部终端。
   useEffect(() => {
     const onKey = (event: KeyboardEvent) => {
@@ -551,7 +496,7 @@ export default function App() {
       } else if (key === '\\' && view === 'chat') {
         event.preventDefault()
         toggleInspector()
-      } else if (event.key === '`' && view === 'chat') {
+      } else if (event.key === '`' && terminalContextKey !== null) {
         event.preventDefault()
         if (codeOpen) toggleEditorTerminal()
         else toggleTerminal()
@@ -559,7 +504,7 @@ export default function App() {
     }
     window.addEventListener('keydown', onKey)
     return () => window.removeEventListener('keydown', onKey)
-  }, [view, toggleInspector, toggleTerminal, codeOpen, toggleEditorTerminal, teamHome, group])
+  }, [view, toggleInspector, terminalContextKey, toggleTerminal, codeOpen, toggleEditorTerminal, teamHome, group])
 
   // 对话里的路径始终从会话工作区打开，不能沿用右键浏览其他项目时的 root。
   useEffect(() => {
@@ -572,7 +517,25 @@ export default function App() {
     return () => window.removeEventListener(OPEN_FILE_EVENT, onOpenFile)
   }, [openFile])
 
+  const abortRef = useRef<AbortController | null>(null)
+  const stopRequestsRef = useRef(new Set<string>())
+  const detailAbortRef = useRef<AbortController | null>(null)
+  const openSeq = useRef(0)
+  const lifetime = useRef(new AbortController())
+  useLayoutEffect(() => {
+    const controller = new AbortController()
+    lifetime.current = controller
+    return () => {
+      // 只中止当前页面的观察和未完成的提交链；不是向后端发送取消任务。
+      controller.abort()
+      detailAbortRef.current?.abort()
+      abortRef.current?.abort()
+    }
+  }, [])
+
   const onWorkspaceSwitched = useCallback(() => {
+    // 设置中的慢切换回执可能晚于退出/重配，不能再清理新实例的文件地址。
+    if (lifetime.current.signal.aborted) return
     setWorkspaceKey((prev) => prev + 1)
     closeFile()
     void loadEnvironmentInfo()
@@ -580,10 +543,9 @@ export default function App() {
 
   const openSettings = useCallback((tab: SettingsTab = 'look') => {
     setSettingsTab(tab)
-    setView('settings')
-    setNavOpen(false)
-    setUrlParams({ view: 'settings', settings: tab })
-  }, [])
+    switchView('settings')
+    setUrlParams({ settings: tab })
+  }, [switchView])
 
   /** 左导航「对话」：回到对话视图（有当前会话就回到会话，否则是带会话目录的新对话空屏）。 */
   const openChatEntry = useCallback(() => {
@@ -605,20 +567,8 @@ export default function App() {
     return () => document.removeEventListener('keydown', close, true)
   }, [openChatEntry, view])
 
-  const abortRef = useRef<AbortController | null>(null)
-  const detailAbortRef = useRef<AbortController | null>(null)
-  const openSeq = useRef(0)
   const chatRef = useRef<HTMLDivElement>(null)
   const stickToBottom = useRef(true)
-
-  // 记住上次的选择，但只当"新会话的默认值"；打开旧会话时以它自己最后一轮的记录为准。
-  useEffect(() => {
-    try {
-      localStorage.setItem('ua.permission', permission)
-    } catch {
-      // ignore
-    }
-  }, [permission])
 
   // 到点把 doneUntil 清零；清零会让 fishMood 回到 idle，阿墨收工。
   useEffect(() => {
@@ -626,18 +576,6 @@ export default function App() {
     const timer = window.setTimeout(() => setDoneUntil(0), Math.max(0, doneUntil - Date.now()))
     return () => window.clearTimeout(timer)
   }, [doneUntil])
-
-  const refreshSessions = useCallback(async () => {
-    try {
-      setSessions(await api.listSessions())
-    } catch (err) {
-      setError(errorText(err))
-    }
-  }, [])
-
-  useEffect(() => {
-    void refreshSessions()
-  }, [refreshSessions])
 
   // FE-04：启动时探测后端能力（/runtime/info）并拉一次后端通知历史（老后端 404 时保持为空）。
   const loadRuntimeInfo = useCallback(async () => {
@@ -648,18 +586,9 @@ export default function App() {
     }
   }, [])
 
-  const refetchNoticeHistory = useCallback(async () => {
-    try {
-      setNoticeHistory(await api.noticesHistory({ limit: 50 }))
-    } catch {
-      // 旧后端没有 /notices/history：通知中心继续用本页内存记录，不伪造历史。
-    }
-  }, [])
-
   useEffect(() => {
     void loadRuntimeInfo()
-    void refetchNoticeHistory()
-  }, [loadRuntimeInfo, refetchNoticeHistory])
+  }, [loadRuntimeInfo])
 
   // 智能体发现（Agent Hub M0）：启动时拉一次本机探测结果；旧后端/测试 mock 没有该接口时静默跳过。
   useEffect(() => {
@@ -678,24 +607,6 @@ export default function App() {
     }
   }, [])
 
-  const ackNotices = useCallback(async (lastId?: number) => {
-    try {
-      const res = await api.ackNotices(lastId)
-      setNoticeHistory((prev) =>
-        prev
-          ? {
-              ...prev,
-              ack_id: res.last_id,
-              last_id: Math.max(prev.last_id, res.last_id),
-              unread: res.unread,
-            }
-          : prev,
-      )
-    } catch {
-      // 旧后端没有通知确认接口：本地已读仍然生效，不报错打断阅读。
-    }
-  }, [])
-
   /** 把后端会话详情套用到界面（hydrate 的单一入口，刷新/重同步都走这里）。 */
   const applyDetail = useCallback((detail: SessionDetail) => {
     dispatch({ type: 'hydrate', events: detail.events, running: remoteRunningRef.current })
@@ -704,22 +615,18 @@ export default function App() {
     setGoal(detail.goal ?? null)
     setTaskProjection(detail.task ?? null)
     setGroup(detail.group ?? null)
-    // 后端把 pending_approvals 直接给成条目数组（群聊会聚合子会话）；旧 mock 是数字计数。
-    const pendingList = detail.pending_approvals
-    setPendingApprovals(Array.isArray(pendingList) ? pendingList.length : (pendingList ?? 0))
-    setQuestions(detail.pending_questions ?? [])
-    for (const [callId, mustConfirm] of approvalMetaFromEvents(detail.events)) {
-      approvalMetaRef.current.set(callId, mustConfirm)
-    }
-    const recorded = lastPermission(detail.events)
-    if (recorded) setPermission(recorded)
-  }, [])
+    seedPrompts(detail)
+  }, [seedPrompts])
 
+  // 所有后台补水共用一次打开的信号，包括群聊定时刷新和 SSE 收尾。
   const refreshCurrentDetail = useCallback(async (id: string, signal?: AbortSignal) => {
+    const view = detailAbortRef.current?.signal
+    if (!view || view.aborted || signal?.aborted || currentIdRef.current !== id) return
     try {
-      const detail = await api.getSession(id, signal)
-      if (signal?.aborted || id !== currentIdRef.current) return
+      const detail = await api.getSession(id, view)
+      if (view.aborted || signal?.aborted) return
       applyDetail(detail)
+      return true
     } catch {
       // 轮询/重同步失败不打断界面，下一次会再试。
     }
@@ -727,12 +634,14 @@ export default function App() {
 
   const openSession = useCallback(
     async (id: string | null, restoreFromUrl = false) => {
+      if (lifetime.current.signal.aborted) return false
       setTeamHome(false)
       setMonitor(null)
       // 只在首次恢复深链时保留文件，切换会话不能继续展示上一个项目的预览。
       if (!restoreFromUrl) closeFile()
       setExpandedGroupId(null)
       abortRef.current?.abort()
+      abortRef.current = null
       detailAbortRef.current?.abort()
       const controller = new AbortController()
       detailAbortRef.current = controller
@@ -740,16 +649,13 @@ export default function App() {
       setStreaming(false)
       remoteRunningRef.current = false
       setRemoteRunning(false)
-      setApprovals([])
-      setQuestions([])
-      setDismissedQuestionId(null)
-      setPendingApprovals(0)
+      resetPrompts()
       setGroup(null)
       setGroupRouting(null)
-      approvalMetaRef.current = new Map()
       setError(null)
       setResync('')
-      setCurrentId(id)
+      currentIdRef.current = id
+      setSelection(id ? { id, signal: controller.signal } : null)
       dispatch({ type: 'reset' })
       setMetrics(null)
       setGoal(null)
@@ -764,16 +670,18 @@ export default function App() {
         if (seq !== openSeq.current || controller.signal.aborted) return
         applyDetail(detail)
         stickToBottom.current = true
+        return true
       } catch (err) {
         if (controller.signal.aborted || seq !== openSeq.current) return
         setError(errorText(err))
       }
     },
-    [applyDetail, closeFile, setCurrentId],
+    [applyDetail, closeFile, resetPrompts],
   )
 
   const createSession = useCallback(
     async (choice: NewSessionInput, useHomeDraft = false) => {
+      const { signal } = lifetime.current
       try {
         // 新建会话默认是空白会话；群聊（M2）带参与者/路由/轮次预算，且不能绑定单个 agent。
         const isGroup = choice.kind === 'group'
@@ -794,16 +702,18 @@ export default function App() {
               }
             : {}),
         })
+        if (signal.aborted) return
         setPendingModelId(null)
         setPendingAgentId(null)
         await refreshSessions()
+        if (signal.aborted) return
         setView('chat')
         setUrlParams({ view: null })
         if (useHomeDraft && !isGroup && drafts.has(null)) {
-          drafts.set(meta.session_id, drafts.get(null)!)
-          drafts.delete(null)
+          drafts.move(null, meta.session_id)
         }
         await openSession(meta.session_id)
+        if (signal.aborted) return
         void loadEnvironmentInfo()
         broadcastSessionsChanged()
         setPreset(undefined)
@@ -817,14 +727,29 @@ export default function App() {
     [openSession, refreshSessions, pendingAgentId, pendingModelId, drafts, loadEnvironmentInfo],
   )
 
+  const updateSessionWorkspace = useCallback(async (sessionId: string, input: SessionWorkspaceInput) => {
+    const { signal } = lifetime.current
+    if (signal.aborted) return false
+    const meta = await api.setSessionWorkspace(sessionId, input)
+    if (signal.aborted) return false
+    // 写回执是新的会话事实，旧列表不得再覆盖它。终端卸载不等随后的列表/详情请求。
+    const confirmed = meta?.session_id === sessionId
+    invalidateList()
+    setSessions(rows => rows.map(row => row.session_id !== sessionId ? row :
+      confirmed ? meta : { ...row, cwd: null }))
+    if (sessionId === currentIdRef.current) onWorkspaceSwitched()
+    void refreshSessions()
+    broadcastSessionsChanged()
+    if (!confirmed) throw new Error('会话工作区回执不一致，请重新获取会话核对，勿重复提交。')
+    return true
+  }, [onWorkspaceSwitched, refreshSessions, invalidateList, setSessions])
+
   const applySessionWorkspace = useCallback(
     async (sessionId: string, input: SessionWorkspaceInput) => {
+      const { signal } = lifetime.current
       try {
-        await api.setSessionWorkspace(sessionId, input)
-        await refreshSessions()
-        closeFile()
-        void loadEnvironmentInfo()
-        setWorkspaceKey((prev) => prev + 1)
+        if (!(await updateSessionWorkspace(sessionId, input))) return
+        if (signal.aborted || sessionId !== currentIdRef.current) return
         setWorkspaceDialogOpen(false)
         showFlash(
           input.detach || !input.path
@@ -839,22 +764,19 @@ export default function App() {
         throw new Error(message)
       }
     },
-    [closeFile, refreshSessions, showFlash, loadEnvironmentInfo],
+    [updateSessionWorkspace, showFlash],
   )
 
   // 侧栏右键「移出工作区归属」：复用 detach 语义，会话回到个人分组，历史不动。
   const detachSession = useCallback(
     async (sessionId: string) => {
+      const { signal } = lifetime.current
       try {
-        await api.setSessionWorkspace(sessionId, { path: null, detach: true })
-        await refreshSessions()
+        if (!(await updateSessionWorkspace(sessionId, { path: null, detach: true }))) return
+        if (signal.aborted) return
         if (sessionId === currentIdRef.current) {
-          await refreshCurrentDetail(sessionId)
-          void loadEnvironmentInfo()
-          setWorkspaceKey((prev) => prev + 1)
-          closeFile()
+          void refreshCurrentDetail(sessionId, signal)
         }
-        broadcastSessionsChanged()
         showFlash('已移出工作区归属，会话回到个人分组')
       } catch (err) {
         if (err instanceof ApiError && err.status === 409 && err.code === 'WORKSPACE_BUSY') {
@@ -866,7 +788,7 @@ export default function App() {
         setError(errorText(err))
       }
     },
-    [closeFile, loadEnvironmentInfo, refreshCurrentDetail, refreshSessions, showFlash],
+    [updateSessionWorkspace, refreshCurrentDetail, showFlash],
   )
 
   // 打开页面时**不自动进入任何会话**，只有 URL 里明确给了 session 才恢复。
@@ -877,8 +799,10 @@ export default function App() {
     if (target) void openSession(target.session_id, true)
   }, [sessions, currentId, openSession])
 
-  const send = useCallback(
-    async (text: string, attachments: AttachmentRef[] = [], fresh = false) => {
+  const runSend = useCallback(
+    async (text: string, attachments: AttachmentRef[], fresh: boolean, acknowledge: () => void) => {
+      const { signal } = lifetime.current
+      if (signal.aborted) return
       // 新一轮发送即打断正在播报的回答（基础打断）。
       stopAnnounce()
       // 群聊参与者输出的只读子会话（readonly）不能当普通会话续聊。
@@ -890,6 +814,8 @@ export default function App() {
       // 就该把会话建出来、切到对话工作区，再发。
       let id = fresh ? null : currentId
       if (!id) {
+        const startedAt = openSeq.current
+        const startingSession = currentIdRef.current
         try {
           const meta = await api.createSession({
             title: '新会话',
@@ -897,17 +823,38 @@ export default function App() {
             ...(pendingModelId ? { modelId: pendingModelId } : {}),
             ...(pendingAgentId ? { agentId: pendingAgentId } : {}),
           })
+          if (signal.aborted) return
+          if (startedAt !== openSeq.current || startingSession !== currentIdRef.current) {
+            // 服务端可能已经建好空会话，只刷新列表；不要把用户拉回或重放首条消息。
+            void refreshSessions()
+            return
+          }
           setPendingModelId(null)
           setPendingAgentId(null)
           id = meta.session_id
+          drafts.move(null, id)
           setView('chat')
-          setUrlParams({ view: null, file: null, browse: null, settings: null })
-          await openSession(id)
-          await refreshSessions()
+          setUrlParams({ view: null, file: null, browse: null, root: null, settings: null })
+          if (!(await openSession(id)) || signal.aborted) return
+          const opened = openSeq.current
+          const rows = await refreshSessions()
+          if (signal.aborted || currentIdRef.current !== id || opened !== openSeq.current) return
+          if (!rows?.some(row => row.session_id === id && !row.readonly)) {
+            setError('新会话尚未确认，已保留草稿。请刷新会话后再发送。')
+            return
+          }
         } catch (err) {
           setError(errorText(err))
           return
         }
+      }
+
+      const view = detailAbortRef.current?.signal
+      if (!view || view.aborted || currentIdRef.current !== id) return
+      const finishRefresh = () => {
+        void refreshCurrentDetail(id).then(applied => {
+          if (applied && !view.aborted) setRefreshToken(prev => prev + 1)
+        })
       }
 
       // 群聊会话（M2）：走一次性派发接口（整批参与者完成才返回），期间定时刷新详情补水。
@@ -928,19 +875,17 @@ export default function App() {
         setError(null)
         setResync('')
         stickToBottom.current = true
-        const refreshTimer = window.setInterval(() => {
-          void api
-            .getSession(id)
-            .then((detail) => {
-              if (currentIdRef.current === id) applyDetail(detail)
-            })
-            .catch(() => undefined)
-        }, 1500)
+        const refreshTimer = window.setInterval(() => void refreshCurrentDetail(id), 1500)
+        const stopRefresh = () => window.clearInterval(refreshTimer)
+        view.addEventListener('abort', stopRefresh, { once: true })
         try {
           const result = await api.groupDispatch(id, {
             prompt: text,
             ...(groupRouting ? { routing: groupRouting } : {}),
           })
+          if (signal.aborted) return
+          acknowledge()
+          if (view.aborted) return
           if (result.group) setGroup(result.group)
           const replied = result.results?.length ?? 0
           const failed = (result.results ?? []).filter(
@@ -966,24 +911,22 @@ export default function App() {
             showFlash(replied > 0 ? `${replied} 位参与者已回复` : '群聊已处理本次消息')
           }
         } catch (err) {
+          if (view.aborted) return
           const message = errorText(err)
           setError(message)
           setResync(`群聊派发未完成：${message}`)
         } finally {
-          window.clearInterval(refreshTimer)
-          setStreaming(false)
-          remoteRunningRef.current = false
-          setRemoteRunning(false)
-          setDoneUntil(Date.now() + 4200)
-          void refreshSessions()
-          broadcastSessionsChanged()
-          void api
-            .getSession(id)
-            .then((detail) => {
-              if (currentIdRef.current === id) applyDetail(detail)
-              setRefreshToken((prev) => prev + 1)
-            })
-            .catch(() => undefined)
+          view.removeEventListener('abort', stopRefresh)
+          stopRefresh()
+          if (!view.aborted) {
+            setStreaming(false)
+            remoteRunningRef.current = false
+            setRemoteRunning(false)
+            setDoneUntil(Date.now() + 4200)
+            void refreshSessions()
+            broadcastSessionsChanged()
+            finishRefresh()
+          }
         }
         return
       }
@@ -1013,6 +956,14 @@ export default function App() {
         await streamTurn(id, text, {
           attachments,
           onFrame: (frame: StreamFrame) => {
+            if (view.aborted || controller.signal.aborted) return
+            // Both agent implementations emit turn-start only after durable user/turn
+            // logging. An HTTP 200 or an error notice alone is NOT a send receipt.
+            if (frame.type === 'agent/turn-start' || frame.type === 'agent/turn-end'
+              || (frame.type === 'agent/notice'
+                && (frame.data as { source?: string } | null)?.source === 'command')) {
+              acknowledge()
+            }
             if (frame.type === 'agent/turn-end') sawTurnEnd = true
             if (frame.type === 'agent/chunk') {
               const chunk = (frame.data as { chunk?: { type?: string; text?: string } } | null)
@@ -1030,6 +981,7 @@ export default function App() {
               sealSegment()
             }
             if (frame.type === 'agent/notice') {
+              if (!canReceiveNotice()) return
               pushNotice((frame.data ?? {}) as NoticePayload, 'turn')
             }
             dispatch({ type: 'frame', frame })
@@ -1040,7 +992,7 @@ export default function App() {
             const nextGoal = goalFromFrame(frame)
             if (nextGoal !== undefined) setGoal(nextGoal)
           },
-          permission,
+          permission: id === currentId ? permission : preferredPermission,
           signal: controller.signal,
         })
       } catch (err) {
@@ -1050,52 +1002,68 @@ export default function App() {
           setError(failMessage)
         }
       } finally {
-        // 正常结束时 `agent/turn-end` 已经把这一轮标成完成；这里兜底流关掉却没等到
-        // turn-end 的情况（断线 / 被叫停）：不能因为流断了就把任务当成完成——
-        // 重新拉一次后端会话详情，以落盘事实为准（TASK-09）。
-        dispatch({
-          type: 'finish',
-          status: failed ? 'error' : controller.signal.aborted ? 'stopped' : 'done',
-          error: failMessage || undefined,
-        })
-        setStreaming(false)
-        setApprovals([])
-        if (!failed && !controller.signal.aborted) setDoneUntil(Date.now() + 4200)
-        abortRef.current = null
-        void refreshSessions()
-        broadcastSessionsChanged()
-        if (!controller.signal.aborted && !sawTurnEnd) {
-          setResync('对话流在收到 turn-end 前中断：已重新同步后端会话状态（不视为完成）')
-        }
-        // 一轮正常结束且最后一条 assistant 文本非空：尝试自动播报（去重/开关/可用性在 announcer 内判定）。
-        if (!failed && !controller.signal.aborted) {
-          const answer = (segmentText.trim() ? segmentText : assistantText).trim()
-          // 按文本去重（announcer 内同时记 key 与 text）。
-          if (answer) void announceAnswer('', answer)
-        }
-        void api
-          .getSession(id)
-          .then((detail) => {
-            if (currentIdRef.current === id) applyDetail(detail)
-            setRefreshToken((prev) => prev + 1)
+        if (!view.aborted) {
+          // 正常结束时 `agent/turn-end` 已经把这一轮标成完成；这里兜底流关掉却没等到
+          // turn-end 的情况（断线 / 被叫停）：不能因为流断了就把任务当成完成——
+          // 重新拉一次后端会话详情，以落盘事实为准（TASK-09）。
+          dispatch({
+            type: 'finish',
+            status: failed ? 'error' : controller.signal.aborted ? 'stopped' : 'done',
+            error: failMessage || undefined,
           })
-          .catch(() => undefined)
+          setStreaming(false)
+          if (!failed && !controller.signal.aborted) setDoneUntil(Date.now() + 4200)
+          abortRef.current = null
+          void refreshSessions()
+          broadcastSessionsChanged()
+          if (!controller.signal.aborted && !sawTurnEnd) {
+            setResync('对话流在收到 turn-end 前中断：已重新同步后端会话状态（不视为完成）')
+          }
+          // 一轮正常结束且最后一条 assistant 文本非空：尝试自动播报（去重/开关/可用性在 announcer 内判定）。
+          if (!failed && !controller.signal.aborted) {
+            const answer = (segmentText.trim() ? segmentText : assistantText).trim()
+            // 按文本去重（announcer 内同时记 key 与 text）。
+            if (answer) void announceAnswer('', answer)
+          }
+          finishRefresh()
+        }
       }
     },
     [
-      applyDetail,
+      refreshCurrentDetail,
       currentId,
+      drafts,
       group,
       groupRouting,
       openSession,
       pendingAgentId,
       pendingModelId,
       permission,
+      preferredPermission,
+      canReceiveNotice,
       pushNotice,
       refreshSessions,
       sessions,
       showFlash,
     ],
+  )
+
+  // A receipt releases the submitted draft; generation/observation still runs to completion.
+  const withReceipt = useCallback((run: (ack: () => void) => Promise<void>) => {
+    const { signal } = lifetime.current
+    if (signal.aborted) return Promise.resolve(false)
+    return new Promise<boolean>(resolve => {
+      const reject = () => resolve(false)
+      signal.addEventListener('abort', reject, { once: true })
+      void run(() => resolve(!signal.aborted))
+        .catch(err => { if (!signal.aborted) setError(errorText(err)) })
+        .finally(() => { signal.removeEventListener('abort', reject); resolve(false) })
+    })
+  }, [])
+  const send = useCallback(
+    (text: string, attachments: AttachmentRef[] = [], fresh = false) =>
+      withReceipt(ack => runSend(text, attachments, fresh, ack)),
+    [runSend, withReceipt],
   )
 
   // 切换当前会话绑定的智能体（下一轮生效）；还没有会话时先记下来，首次建会话时带上。
@@ -1111,7 +1079,7 @@ export default function App() {
         item.session_id === id ? { ...item, agent_id: meta.agent_id ?? null } : item,
       ),
     )
-  }, [])
+  }, [setSessions])
 
   // 切换当前会话使用的模型（下一轮生效）；还没有会话时先记下来，首次建会话时带上。
   const changeModel = useCallback(async (nextModelId: string | null) => {
@@ -1126,7 +1094,7 @@ export default function App() {
         item.session_id === id ? { ...item, model_id: meta.model_id ?? null } : item,
       ),
     )
-  }, [])
+  }, [setSessions])
 
   // 刷新页面 / SSE 断开后，后端这一轮可能还在跑。没有活跃的对话流时用
   // `/sessions/{id}/status` 持续探测：还在跑就把那轮标回"进行中"并刷新步骤/工具，
@@ -1162,244 +1130,41 @@ export default function App() {
 
   const stop = useCallback(async () => {
     stopAnnounce()
-    // 先取消后 abort：abort 只断开这条 SSE，后端的 turn 还在继续跑。
-    if (currentId) await api.cancel(currentId).catch(() => undefined)
-    abortRef.current?.abort()
-  }, [currentId])
+    const id = currentIdRef.current
+    if (!id || stopRequestsRef.current.has(id)) return
+    const controller = abortRef.current
+    const seq = openSeq.current
+    const isCurrentTurn = () => currentIdRef.current === id
+      && abortRef.current === controller && openSeq.current === seq
+    stopRequestsRef.current.add(id)
+    showFlash('正在请求停止，仍以服务端执行状态为准')
+    try {
+      const receipt = await api.cancel(id)
+      if (!isCurrentTurn()) return
+      showFlash(receipt.cancelled
+        ? '停止请求已受理，等待服务端确认结束'
+        : '服务端未发现可取消的前台轮次，正在核对状态')
+      // Acceptance is not completion. Keep observing the stream until the real turn-end;
+      // without a live stream the existing status poll reconciles the remote turn.
+      if (!controller) void refreshCurrentDetail(id)
+    } catch (err) {
+      if (isCurrentTurn()) {
+        setError(`停止请求未确认：${errorText(err)}。请重试，仍以服务端状态为准。`)
+      }
+    } finally {
+      stopRequestsRef.current.delete(id)
+    }
+  }, [refreshCurrentDetail, showFlash])
 
   const steer = useCallback(
-    async (text: string) => {
+    (text: string) => withReceipt(async ack => {
       if (!currentId) return
-      try {
-        const receipt = await api.steer(currentId, text)
-        showFlash(`已插话：下一个 step 边界生效（队列 ${receipt.pending_next_step}）`)
-      } catch (err) {
-        setError(errorText(err))
-      }
-    },
-    [currentId, showFlash],
-  )
-
-  // 审批走带外通道，SSE 里不推审批事件，只能轮询。
-  // 条件只看 currentId，不看 streaming：刷新后 streaming 会重置为 false，
-  // 但后端那个 turn 可能正卡在审批上等答复。
-  useEffect(() => {
-    if (!currentId) return
-    let cancelled = false
-
-    const tick = async () => {
-      const pollSeq = ++approvalPollSeqRef.current
-      let expectedRevision = approvalRevisionRef.current
-      const isStale = () =>
-        cancelled ||
-        pollSeq !== approvalPollSeqRef.current ||
-        approvalRevisionRef.current !== expectedRevision
-      try {
-        let list = await api.approvals(currentId)
-        if (isStale()) return
-        if (list.length > 0) {
-          // 旧后端的 `/approvals` 不含 must_confirm（APPROVAL-META-01）：仅在字段缺失时
-          // 从会话事件补齐；新后端直接返回完整元信息（must_confirm / rememberable / 超时）。
-          const needsMeta = list.some(
-            (item) =>
-              typeof item.must_confirm !== 'boolean' ||
-              typeof item.rememberable !== 'boolean',
-          )
-          if (
-            needsMeta &&
-            list.some((item) => !approvalMetaRef.current.has(item.tool_call_id))
-          ) {
-            try {
-              const detail = await api.getSession(currentId)
-              if (isStale()) return
-              for (const [callId, mustConfirm] of approvalMetaFromEvents(detail.events)) {
-                approvalMetaRef.current.set(callId, mustConfirm)
-              }
-            } catch {
-              // 补齐失败不阻塞审批：未知 must_confirm 的请求不自动批准，交给用户逐次确认。
-            }
-          }
-          list = enrichApprovals(list, approvalMetaRef.current)
-          // 只有明确 must_confirm=false 的请求才允许被“全自动”档位自动批准；
-          // must_confirm=true（重放守卫 / 后台无人值守守卫 / 始终确认）或元信息未知 →
-          // 必须由用户逐次确认，不能被自动放行。rememberable 未知也不影响单次自动批准，
-          // 但不会被记为“本会话已批准”（记忆授权只走显式点击）。
-          const auto =
-            permission === 'allow'
-              ? list.filter(
-                  (item) =>
-                    item.must_confirm === false &&
-                    !decideInFlightRef.current.has(`${currentId}:${item.tool_call_id}`),
-                )
-              : []
-          if (auto.length > 0) {
-            // 本轮即将自动提交：先递增修订号，让同时开始的旧重查/旧轮询快照失效；
-            // 任何外部手动决定也会继续递增，后续校验据此丢弃过期快照。
-            approvalRevisionRef.current += 1
-            expectedRevision = approvalRevisionRef.current
-            const resolvedAutoIds = new Set<string>()
-            await Promise.all(
-              auto.map(async (item) => {
-                const key = `${currentId}:${item.tool_call_id}`
-                decideInFlightRef.current.add(key)
-                try {
-                  const result = await api.decide(
-                    currentId,
-                    item.tool_call_id,
-                    true,
-                    'allowed by permission=allow',
-                  )
-                  // R4：只有后端明确 resolved===true 才算自动批准成功；undefined/null/
-                  // 空对象/204 等不确定响应保留审批项，交给后续轮询重新查询权威状态。
-                  if (result?.resolved === true) resolvedAutoIds.add(item.tool_call_id)
-                } catch {
-                  // 自动批准提交失败/结果不确定：不移除审批项，留给用户或下一轮轮询处理。
-                } finally {
-                  decideInFlightRef.current.delete(key)
-                }
-              }),
-            )
-            if (isStale()) return
-            if (resolvedAutoIds.size > 0) {
-              list = list.filter((item) => !resolvedAutoIds.has(item.tool_call_id))
-            }
-          }
-        }
-        if (isStale()) return
-        setApprovals(list)
-      } catch {
-        // 轮询失败不弹错：下一轮会重试，频繁报错只会淹没真正的问题。
-      }
-    }
-
-    void tick()
-    const timer = window.setInterval(tick, streaming ? 900 : 3000)
-    return () => {
-      cancelled = true
-      window.clearInterval(timer)
-    }
-  }, [streaming, currentId, permission, approvalPushTick])
-
-  // B4(12-03)：失败/结果不确定时从后端重查权威审批列表，不靠本地猜测。
-  const reconcileApprovals = useCallback(async (id: string) => {
-    const seq = ++reconcileSeqRef.current
-    const revisionAtStart = approvalRevisionRef.current
-    try {
-      const list = await api.approvals(id)
-      if (currentIdRef.current !== id) return
-      // 迟到的旧重查不得覆盖更新的重查结果或已确认的本地决定。
-      if (seq !== reconcileSeqRef.current) return
-      if (approvalRevisionRef.current !== revisionAtStart) return
-      approvalRevisionRef.current += 1
-      setApprovals(enrichApprovals(list, approvalMetaRef.current))
-    } catch {
-      // 权威列表也查不到：保留当前审批项，等待下一轮轮询对齐。
-    }
-  }, [])
-
-  const decide = useCallback(
-    async (approved: boolean, applyToSession: boolean) => {
-      const target = approvals[0]
-      if (!target || !currentId) return
-      const key = `${currentId}:${target.tool_call_id}`
-      if (decideInFlightRef.current.has(key)) return
-      // must_confirm 的调用必须逐次确认：即便调用方传了 applyToSession 也不扩大权限档位；
-      // “本会话全部允许”只在后端明确 rememberable=true 且 must_confirm=false 时才生效。
-      const apply =
-        approved &&
-        applyToSession &&
-        target.must_confirm === false &&
-        target.rememberable === true &&
-        target.rememberable_known !== false
-      decideInFlightRef.current.add(key)
-      try {
-        const result = await api.decide(
-          currentId,
-          target.tool_call_id,
-          approved,
-          apply ? 'allowed for session' : undefined,
-        )
-        if (currentIdRef.current !== currentId) return
-        if (result?.resolved !== true) {
-          // R4：只有后端明确 resolved===true 才可认为审批成功。false、undefined/null、
-          // 空对象、204 等不确定响应一律视为"未确认"：不放宽档位、不在本地移除审批项，
-          // 先按权威列表重新查询，再由查询结果决定界面状态。
-          setError('审批未生效：后端未确认本次决定，已重新同步审批状态')
-          await reconcileApprovals(currentId)
-          return
-        }
-        // 只有服务端明确确认成功后才更新本地状态：成功后放宽档位并按 id 精确移除，
-        // 同时递增修订号使迟到的旧轮询/旧重查快照不得把该审批重新写回。
-        approvalRevisionRef.current += 1
-        if (apply) setPermission('allow')
-        setApprovals((prev) =>
-          prev.filter((item) => item.tool_call_id !== target.tool_call_id),
-        )
-        setError(null)
-      } catch (err) {
-        setError(errorText(err))
-        if (currentIdRef.current !== currentId) return
-        // 断网/超时/5xx：请求可能已被后端处理，重查权威状态；明确 4xx 失败时本地
-        // 从未提前修改审批项与档位，保持原状态等待用户重试即可。
-        if (isUncertainDecisionError(err)) await reconcileApprovals(currentId)
-      } finally {
-        decideInFlightRef.current.delete(key)
-      }
-    },
-    [approvals, currentId, reconcileApprovals],
-  )
-
-  // P1-B：`ask_user` 的待答问题同样走带外通道（工具在 handler 内等用户回答），
-  // 与审批同一轮询思路、独立端点。审批优先：approvals 非空时先显示审批弹窗，
-  // 问答弹窗顺延到审批处理完后出现（问题仍在等待表中，不会丢）。
-  useEffect(() => {
-    if (!currentId) return
-    let cancelled = false
-
-    const tick = async () => {
-      try {
-        const list = await api.questions(currentId)
-        if (cancelled) return
-        setQuestions(list)
-      } catch {
-        // 轮询失败不弹错：下一轮会重试，频繁报错只会淹没真正的问题。
-      }
-    }
-
-    void tick()
-    const timer = window.setInterval(tick, streaming ? 900 : 3000)
-    return () => {
-      cancelled = true
-      window.clearInterval(timer)
-    }
-  }, [streaming, currentId])
-
-  // 当前应展示的待答问题：跳过用户已选「稍后回答」的那条（其它新问题仍会弹出）。
-  const visibleQuestion = useMemo(
-    () => questions.find((item) => item.question_id !== dismissedQuestionId) ?? null,
-    [questions, dismissedQuestionId],
-  )
-
-  const submitAnswers = useCallback(
-    async (answers: string[]) => {
-      if (!visibleQuestion || !currentId) return
-      const target = visibleQuestion
-      try {
-        await api.answerQuestion(currentId, target.question_id, answers)
-        setDismissedQuestionId(null)
-        setQuestions((prev) => prev.filter((item) => item.question_id !== target.question_id))
-      } catch (err) {
-        setError(errorText(err))
-        // 失败时刷新一次列表：可能已被答复/超时（后端 404/409），弹窗应随之关闭。
-        try {
-          const list = await api.questions(currentId)
-          setQuestions(list)
-        } catch {
-          // 忽略：下一轮轮询会再试。
-        }
-      }
-    },
-    [currentId, visibleQuestion],
+      const receipt = await api.steer(currentId, text)
+      if (!receipt?.id || lifetime.current.signal.aborted) return
+      ack()
+      showFlash(`已插话：下一个 step 边界生效（队列 ${receipt.pending_next_step}）`)
+    }),
+    [currentId, showFlash, withReceipt],
   )
 
   const rename = useCallback(
@@ -1417,50 +1182,45 @@ export default function App() {
 
   const remove = useCallback(
     async (id: string) => {
+      const { signal } = lifetime.current
+      const original = drafts.snapshot(id)
       try {
         await api.deleteSession(id)
-        drafts.delete(id)
+        if (signal.aborted) return
+        if (drafts.snapshot(id) === original) drafts.delete(id)
+        invalidateList()
+        setSessions(rows => rows.filter(row => row.session_id !== id))
         if (id === currentIdRef.current) {
-          detailAbortRef.current?.abort()
-          // 在旧列表刷新前清掉深链，避免自动恢复刚被移除的会话。
-          setUrlParams({ session: null })
-          closeFile()
-          setCurrentId(null)
-          setGoalEditor(null)
-          dispatch({ type: 'reset' })
-          setMetrics(null)
-          setTodos([])
-          setGoal(null)
-          setTaskProjection(null)
-          setPendingApprovals(0)
-          setGroup(null)
-          setGroupRouting(null)
+          // 与手动离开会话共用清理：同时撤下旧详情、工具弹窗、终端与深链。
+          void openSession(null)
         }
         await refreshSessions()
+        if (signal.aborted) return
         broadcastSessionsChanged()
       } catch (err) {
         setError(errorText(err))
       }
     },
-    [closeFile, refreshSessions, drafts, setCurrentId],
+    [openSession, refreshSessions, drafts, invalidateList, setSessions],
   )
 
   // —— 常驻通知（/notices）：主动提醒 / 后台任务事件 / 审批推送；断线自动重连并重同步 ——
   const onNoticeFrame = useCallback(
     (frame: StreamFrame) => {
+      if (!canReceiveNotice()) return
       const id = currentIdRef.current
       if (frame.type === 'agent/notice') {
         const data = (frame.data ?? {}) as NoticePayload & { sessionId?: string }
         const isReminder = data.source === 'reminder' || typeof data.reminder_id === 'string'
         if (data.text) showFlash(data.text, { sticky: isReminder })
-        pushNotice(data, 'notices')
+        pushNotice({ ...data, session_id: data.session_id || data.sessionId }, 'notices')
         void refreshSessions()
         const target = data.session_id ?? data.sessionId
         if (id && !streaming && (!target || target === id)) {
           void refreshCurrentDetail(id)
         }
         setRefreshToken((prev) => prev + 1)
-        void refetchNoticeHistory()
+        refreshNotices()
         return
       }
       if (!PRODUCT_NOTICE_TYPES.has(frame.type)) return
@@ -1468,12 +1228,15 @@ export default function App() {
       const payload = productNotice(frame)
       if (payload) {
         if (payload.text) showFlash(payload.text)
-        pushNotice(payload, 'notices')
+        pushNotice({ ...payload,
+          session_id: typeof data.session_id === 'string' ? data.session_id : null,
+          task_id: typeof data.task_id === 'string' ? data.task_id : null,
+        }, 'notices')
       }
       const sessionId = typeof data.session_id === 'string' ? data.session_id : null
       if (frame.type === 'task/approval-requested' || frame.type === 'task/approval-decided') {
         // 审批新请求 / 决定 / 超时：立即推一次轮询（不必等下一次定时器）。
-        setApprovalPushTick((prev) => prev + 1)
+        requestApprovalRefresh()
         setRefreshToken((prev) => prev + 1)
         if (id && (sessionId === null || sessionId === id)) void refreshCurrentDetail(id)
       } else if (frame.type === 'task/changed') {
@@ -1483,11 +1246,13 @@ export default function App() {
       } else if (frame.type === 'schedule/changed') {
         setRefreshToken((prev) => prev + 1)
       }
-      void refetchNoticeHistory()
+      refreshNotices()
     },
     [
+      canReceiveNotice,
       pushNotice,
-      refetchNoticeHistory,
+      refreshNotices,
+      requestApprovalRefresh,
       refreshCurrentDetail,
       refreshSessions,
       showFlash,
@@ -1496,15 +1261,16 @@ export default function App() {
   )
 
   const onReconnect = useCallback(() => {
+    requestApprovalRefresh()
     void refreshSessions()
-    void refetchNoticeHistory()
+    refreshNotices()
     setRefreshToken((prev) => prev + 1)
     const id = currentIdRef.current
     if (id && !streaming) {
       void refreshCurrentDetail(id)
       setResync(`通知连接已恢复 · ${new Date().toLocaleTimeString()} 重新同步会话`)
     }
-  }, [refetchNoticeHistory, refreshCurrentDetail, refreshSessions, streaming])
+  }, [refreshNotices, refreshCurrentDetail, refreshSessions, requestApprovalRefresh, streaming])
 
   const notices = useNotices({ onFrame: onNoticeFrame, onReconnect })
 
@@ -1539,11 +1305,6 @@ export default function App() {
     stickToBottom.current = node.scrollHeight - node.scrollTop - node.clientHeight < 80
   }
 
-  const currentMeta = useMemo(
-    () => sessions.find((item) => item.session_id === currentId) ?? null,
-    [sessions, currentId],
-  )
-  const editorRoot = browseRoot ?? (currentMeta?.personal ? null : currentMeta?.cwd ?? null)
   const title = currentMeta?.title ?? '未选择会话'
   // 前端有活跃 SSE，或探测到后端仍在跑这一轮：都算"正在执行"。
   // 刷新/断线后靠后者兜底，界面不会停在一行"未完成"上。
@@ -1628,6 +1389,10 @@ export default function App() {
     setNavOpen(false)
   }
   const toggleMonitor = () => setMonitor(prev => prev ? null : 'side')
+  const openTask = (id?: string) => {
+    setTaskFocus(previous => id ? { id, visit: (previous?.visit ?? 0) + 1 } : undefined)
+    switchView('tasks')
+  }
   const selectSession = (id: string) => {
     setTeamHome(false)
     setMonitor(null)
@@ -1635,7 +1400,6 @@ export default function App() {
     if (view !== 'chat') switchView('chat')
     if (id !== currentId) void openSession(id)
   }
-  const approvalCount = approvals.length > 0 ? approvals.length : pendingApprovals
   const routing = groupRouting ?? (group?.routing as GroupRouting | undefined) ?? 'mention'
   const mention = (name: string) => mentionRef.current?.(name)
   const groupExpanded = expandedGroupId === currentId
@@ -1676,7 +1440,7 @@ export default function App() {
       avatarId={appearance.avatarId}
       avatarEnabled={appearance.avatarEnabled}
       onFishPoke={() => setError(null)}
-      onPermissionChange={setPermission}
+      onPermissionChange={choosePermission}
       onSend={send}
       onSteer={steer}
       onStop={stop}
@@ -1757,19 +1521,20 @@ export default function App() {
       onEdit={(target) => setGoalEditor({ mode: 'amend', goal: target })}
     />
   )
+  const target = approvals[0]
   const topbarActions = (
     <div className="topbar__actions">
-      {approvalCount > 0 && (
-        <button
-          type="button"
-          className="topbar__signal"
-          onClick={openChatEntry}
-          title="有待审批的工具调用"
-        >
+      {owner && <span className={`ua-connection ua-connection--${notices.state}`} role="status" title={notices.lastError || owner.session.device.name}>
+        <span>{notices.label}</span>
+      </span>}
+      <button type="button" className={approvalCount ? 'topbar__signal approval-trigger' : 'icon-btn approval-trigger'}
+        onClick={approvalInbox.show} title="审批中心 · 查看所有可见会话的待办"
+        aria-label={approvalCount ? `审批中心 · 当前会话 ${approvalCount} 个待审批` : '审批中心'}>
+        {approvalCount ? <>
           <span className="topbar__sigdot" aria-hidden="true" />
           <span>{approvalCount} 个待审批</span>
-        </button>
-      )}
+        </> : <Icon name="list" size={17} />}
+      </button>
       {active && view !== 'chat' && (
         <button
           type="button"
@@ -1782,18 +1547,27 @@ export default function App() {
         </button>
       )}
       <NoticeCenter
-        items={noticeLog}
+        items={restricted ? [] : noticeLog}
         history={noticeHistory?.items ?? []}
         historyAvailable={noticeHistory !== null}
         ackId={noticeHistory?.ack_id ?? 0}
         unread={noticeHistory?.unread}
         persistent={noticeHistory?.persistent ?? false}
         historyNote={noticeHistory?.note}
-        onAck={(lastId) => {
-          void ackNotices(lastId)
+        onAck={ackHistory}
+        inbox={inbox}
+        loading={inboxLoading}
+        saving={inboxSaving}
+        error={inboxError}
+        onRefresh={refreshNotices}
+        onRetry={retryInbox}
+        onMarkRead={markRead}
+        onClear={clearNoticeLog}
+        onOpenTask={openTask}
+        onOpenSession={id => {
+          selectSession(id)
+          if (id === currentId) requestApprovalRefresh()
         }}
-        onClear={() => setNoticeLog([])}
-        onOpenSession={selectSession}
       />
       <button
         className="icon-btn topbar__theme"
@@ -1840,10 +1614,10 @@ export default function App() {
               setMonitor(null)
               if (isGroupSession) void openSession(null)
             }}
-            onMonitor={()=>{setNavOpen(false);setMonitor('full')}}
+            onMonitor={()=>{setNavOpen(false);closeTerminals();setMonitor('full')}}
             navigation={teamMode ? <div className="session-list__label">最近协作</div> :
               <TaskShelf sessions={visibleSessions} refreshToken={refreshToken} visible={view === 'chat'}
-                onTask={id => { setTaskFocus(id); switchView('tasks') }}
+                onTask={openTask}
                 onSchedules={() => switchView('proactive')} onSession={selectSession} />
             }
             onCollapse={() => {
@@ -1869,10 +1643,7 @@ export default function App() {
             onNewWorkspace={newWorkspace}
             companionMood={fishMood}
             onCreateGroup={enterTeams}
-            onOpenTasks={() => {
-              setTaskFocus(undefined)
-              switchView('tasks')
-            }}
+            onOpenTasks={() => openTask()}
             onOpenProactive={() => switchView('proactive')}
             onOpenSettings={() => openSettings()}
             activeRail={
@@ -1892,6 +1663,7 @@ export default function App() {
           className={`main${teamMode && monitor ? " ut-monitor-open" : ""}${inspectorOpen ? ' main--with-inspector' : ''}`}
         >
             {teamHome && <TeamHome agents={chatAgents} sessions={visibleSessions} onSelect={selectSession}
+                  onRemove={remove}
               onNew={newTeam} onManage={()=>setAgentsOpen(true)} onToggle={toggleMonitor} monitoring={!!monitor}
               onExpand={()=>{setSidebarHidden(false);setNavOpen(true)}}/>}
             <div
@@ -1900,7 +1672,14 @@ export default function App() {
               inert={teamHome || (teamMode && monitor === 'full')}
               style={{ '--agent-w': `${agentWidth}px`, display: teamHome ? 'none' : undefined } as CSSProperties}
             >
-              {codeOpen && (
+              {waitingForRoot && (
+                <section className="file-drawer" aria-label="代码工作区">
+                  <p role="status">{sessionsLoaded ? '暂时无法确认会话工作区，未打开其他目录的同名文件。' : '正在确认会话工作区…'}</p>
+                  {sessionsLoaded && <button type="button" onClick={() => void refreshSessions()}>重新获取会话</button>}
+                  <button type="button" onClick={closeFile}>关闭文件预览</button>
+                </section>
+              )}
+              {codeOpen && !waitingForRoot && (
                 <>
                   <FileDrawer
                     key={JSON.stringify([workspaceKey, browseRoot, editorRoot ?? workspacePath])}
@@ -2113,8 +1892,10 @@ export default function App() {
           )}
           {view === 'tasks' ? (
             <TaskCenter
+              focusVisit={taskFocus?.visit}
+              onOpenApprovals={approvalInbox.show}
               headerActions={panelHeader}
-              initialTaskId={taskFocus}
+              initialTaskId={taskFocus?.id}
               sessions={sessions}
               currentId={currentId}
               refreshToken={refreshToken}
@@ -2140,7 +1921,7 @@ export default function App() {
                 permissions: (
                   <div className="settings-permissions">
                     <h3 className="pane__title">内置智能体操作权限</h3>
-                    <PermissionPicker value={permission} onChange={setPermission} />
+                    <PermissionPicker value={permission} onChange={choosePermission} />
                   </div>
                 ),
                 suggestions,
@@ -2165,17 +1946,33 @@ export default function App() {
         </Modal>
       )}
 
-      {approvals.length > 0 ? (
-        <ApprovalDialog request={approvals[0]} queued={approvals.length} onDecide={decide} />
+      {approvalInbox.open ? (
+        <ApprovalCenter {...approvalInbox} />
+      ) : target ? (
+        <ApprovalDialog key={target.id || target.tool_call_id} request={target} queued={approvals.length}
+          check={isRecordApproval(target) ? approvalInbox.status(target) : undefined}
+          legacyPhase={legacyPhase} onCheckLegacy={recheckLegacy}
+          onRecheck={approvalInbox.recheck} notice={approvalInbox.notice}
+          onBrowse={isRecordApproval(target) ? approvalInbox.show : undefined}
+          onDecide={(approved, apply) => void decide(target, approved, apply)} />
       ) : (
         visibleQuestion && (
           <AskUserDialog
             key={visibleQuestion.question_id}
             question={visibleQuestion}
             onSubmit={submitAnswers}
-            onDismiss={() => setDismissedQuestionId(visibleQuestion.question_id)}
+            onDismiss={dismissQuestion}
           />
         )
+      )}
+
+      {!approvalInbox.open && !target && approvalInbox.notice && (
+        <div className="toast toast--sticky approval-toast" role="status">
+          <span>{approvalInbox.notice}</span>
+          <button type="button" className="icon-btn" aria-label="关闭审批回执" onClick={approvalInbox.dismiss}>
+            <Icon name="x" size={15} />
+          </button>
+        </div>
       )}
 
       {newSessionKind && (

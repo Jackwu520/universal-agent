@@ -6,6 +6,8 @@
  * 设备状态唯一来源是后端 Home World 的缓存快照。
  */
 
+import { request } from '../../core/api/request'
+export { ApiError } from '../../core/api/request'
 import type {
   Entity,
   HomeActionName,
@@ -13,34 +15,6 @@ import type {
   HomeSnapshot,
   HomeStatus,
 } from './homeTypes'
-
-export class ApiError extends Error {
-  readonly status: number
-
-  constructor(status: number, message: string) {
-    super(message)
-    this.name = 'ApiError'
-    this.status = status
-  }
-}
-
-async function request<T>(path: string, init: RequestInit = {}): Promise<T> {
-  const response = await fetch(path, {
-    ...init,
-    headers: { 'Content-Type': 'application/json', ...(init.headers ?? {}) },
-  })
-  if (!response.ok) {
-    let detail = `HTTP ${response.status}`
-    try {
-      const body = (await response.json()) as { detail?: string }
-      if (body.detail) detail = body.detail
-    } catch {
-      // 错误体不是 JSON 时用状态码兜底。
-    }
-    throw new ApiError(response.status, detail)
-  }
-  return (await response.json()) as T
-}
 
 export const homeApi = {
   entities: () => request<HomeSnapshot>('/api/home/entities'),
