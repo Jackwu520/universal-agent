@@ -7,6 +7,7 @@ import type {
   SkillError,
   SkillInfo,
 } from '../../core/contracts/types'
+import { PluginManager } from './PluginManager'
 import { Icon } from '../../shared/Icon'
 import { isSkillEnabled, loadSkillsBundle } from '../../shared/skills'
 
@@ -155,6 +156,7 @@ export function CapabilitySections() {
           </p>
         ) : null}
       </section>
+      <PluginManager />
     </div>
   )
 }

@@ -39,12 +39,6 @@ function diffLineKind(line: string): string {
   return 'ctx'
 }
 
-/**
- * 附图 data URL 缓存：同一张图在折叠/展开、切换会话时反复渲染，
- * 每次都回后端读一遍既浪费也会闪一下加载态。只缓内存，不写存储。
- */
-const imageCache = new Map<string, string>()
-
 function imageLabel(image: ToolImage): string {
   if (image.caption) return image.caption
   if (image.path.startsWith('data:')) return '附图'
@@ -55,13 +49,15 @@ function imageLabel(image: ToolImage): string {
 /** 工具附图缩略图：先占位，按需向 `/media/file` 要 data URL；失败如实标注。 */
 function ToolImageThumb({
   image,
+  sessionId,
   onZoom,
 }: {
   image: ToolImage
+  sessionId?: string | null
   onZoom: (image: ToolImage, src: string) => void
 }) {
   const [src, setSrc] = useState(() =>
-    image.path.startsWith('data:') ? image.path : (imageCache.get(image.path) ?? ''),
+    image.path.startsWith('data:') ? image.path : '',
   )
   const [failed, setFailed] = useState(false)
   const label = imageLabel(image)
@@ -70,11 +66,10 @@ function ToolImageThumb({
     if (src || image.path.length === 0 || image.path.startsWith('data:')) return
     let alive = true
     api
-      .mediaFile(image.path)
+      .mediaFile(image.path, sessionId)
       .then((preview) => {
         if (!alive) return
         if (preview.kind === 'image') {
-          imageCache.set(image.path, preview.dataUrl)
           setSrc(preview.dataUrl)
         } else {
           setFailed(true)
@@ -86,7 +81,7 @@ function ToolImageThumb({
     return () => {
       alive = false
     }
-  }, [image.path, src])
+  }, [image.path, sessionId, src])
 
   if (!src) {
     return (
@@ -188,7 +183,12 @@ function changeErrorText(err: unknown): string {
  * `sessionId` 用于变更审阅：带 `change_id` 的结果（propose_patch / write_file / edit_file /
  * apply_change / revert_change）会按服务端 `GET /changes` 校准状态，并提供应用/丢弃/撤销。
  */
-export function ToolCard({ item, sessionId }: { item: ToolItem; sessionId?: string | null }) {
+export function ToolCard(props: { item: ToolItem; sessionId?: string | null }) {
+  // 工具调用的放大图、变更审阅回执和错误均只在本次会话/调用有效。
+  return <ToolCardBody key={JSON.stringify([props.sessionId, props.item.callId])} {...props} />
+}
+
+function ToolCardBody({ item, sessionId }: { item: ToolItem; sessionId?: string | null }) {
   const [open, setOpen] = useState(item.status === 'error')
   const [zoom, setZoom] = useState<{ image: ToolImage; src: string } | null>(null)
 
@@ -378,7 +378,8 @@ export function ToolCard({ item, sessionId }: { item: ToolItem; sessionId?: stri
         >
           {item.images.map((image, index) => (
             <ToolImageThumb
-              key={`${image.path}-${index}`}
+              key={JSON.stringify([sessionId, image.path, index])}
+              sessionId={sessionId}
               image={image}
               onZoom={(next, src) => setZoom({ image: next, src })}
             />

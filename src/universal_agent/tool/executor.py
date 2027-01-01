@@ -26,6 +26,7 @@ import os
 from collections.abc import Awaitable, Callable, Mapping, Sequence
 from contextlib import suppress
 from dataclasses import replace
+from datetime import timedelta
 from pathlib import Path
 from typing import Any
 
@@ -251,6 +252,8 @@ class ToolExecutor:
         *,
         approver: Approver | None = None,
         approval_timeout_s: float = 300.0,
+        approval_root: Callable[[], str] | None = None,
+        scheduled_origin: tuple[str, str] | None = None,
         clock: Clock | None = None,
         on_ask: Callable[[ApprovalRequest], Awaitable[None]] | None = None,
         on_decided: Callable[[ApprovalRequest, ApprovalOutcome], Awaitable[None]] | None = None,
@@ -276,6 +279,8 @@ class ToolExecutor:
         self._bus = bus or TypedEventBus()
         self._approver = approver
         self._approval_timeout = approval_timeout_s
+        self._approval_root = approval_root
+        self._scheduled_origin = scheduled_origin
         self._clock = clock or SystemClock()
         self._on_ask = on_ask
         self._on_decided = on_decided
@@ -343,6 +348,8 @@ class ToolExecutor:
 
     def _validity_block(self, tool_name: str, ctx: ToolContext) -> str | None:
         """调用外部注入的执行前守卫；守卫自身异常按 fail-closed 处理。"""
+        if ctx.cancel is not None and ctx.cancel.cancelled:
+            return "round stopped before tool execution"
         guard = self._validity_guard
         if guard is None:
             return None
@@ -422,6 +429,11 @@ class ToolExecutor:
         ``result_budget_chars`` 是执行层覆盖值：批次执行时会把批次预算摊到每次调用，
         让"同一批工具结果合计"也有硬上限；单次调用时 None 表示用实例级预算。
         """
+        return await self._run(call, ctx, result_budget_chars, batch=False)
+
+    async def _run(
+        self, call: ToolCallBlock, ctx: ToolContext, result_budget_chars: int | None, *, batch: bool
+    ) -> ToolRun:
         started = self._clock.monotonic()
         definition = self._registry.get(call.name)
         if definition is None:
@@ -459,6 +471,25 @@ class ToolExecutor:
                 call,
                 _failed(ErrorCode.TOOL_DENIED, blocked),
                 _deny(blocked, "execution-validity-guard"),
+                started,
+            )
+
+        # 任务上限在可扩展的 pre-execute 钩子之前先用已验证参数收窄；
+        # 钩子改写后仍走原 Policy 检查，handler 前还会在授权锁内复检同一事实。
+        try:
+            initial_arguments = args.model_dump(mode="json")
+            operation_reason = self._policy.operation_block_reason(
+                definition.name,
+                initial_arguments,
+                self._effective_danger(definition, initial_arguments),
+            )
+        except Exception as exc:
+            operation_reason = f"task operation precheck failed: {type(exc).__name__}"
+        if operation_reason is not None:
+            return self._finish(
+                call,
+                _failed(ErrorCode.TOOL_DENIED, operation_reason),
+                _deny(operation_reason, "task-operation-scope"),
                 started,
             )
 
@@ -537,6 +568,19 @@ class ToolExecutor:
         must_confirm = (
             forced_replay is not None or definition.always_confirm or decision.must_confirm
         )
+        # 调度不继承前台/驱动免审、会话记忆或普通授权放行。DENY 已提前返回。
+        if self._scheduled_origin and (
+            danger is not DangerLevel.READ or decision.kind is DecisionKind.ASK
+        ):
+            decision = decision.model_copy(
+                update={
+                    "kind": DecisionKind.ASK,
+                    "reason": f"定时任务仅允许本次操作，需单独确认。{decision.reason}",
+                    "remember": False,
+                    "must_confirm": True,
+                }
+            )
+            must_confirm = True
         # 后台执行守卫：ALLOW 档位只代表"用户允许前台放行"，不代表允许后台无人值守
         # 自动跑宿主机命令。OS 级沙盒未接入前一律降级为逐次确认，无审批人则拒绝。
         if (
@@ -656,6 +700,19 @@ class ToolExecutor:
                 danger=danger,
                 arguments=arguments,
                 decision=decision,
+            )
+        except Cancelled as exc:
+            if not batch or exc.token is not ctx.cancel:
+                raise
+            # handler 已进入才可能走到这里。单调 run 仍传播取消；批次保留前项和
+            # 这项不确定的副作用，交给 Agent 写齐结果再按原令牌中止本轮。
+            return self._finish(
+                call,
+                _failed(ErrorCode.TOOL_FAILED, "execution interrupted; verify before retry"),
+                decision,
+                started,
+                arguments=None if arguments == call.arguments else arguments,
+                execution=ToolExecution.PARTIAL,
             )
         except _ValidityBlocked as exc:
             return self._finish(
@@ -829,7 +886,7 @@ class ToolExecutor:
         """
         budget = self._batch_result_budget(len(calls))
         if len(calls) <= 1:
-            return [await self.run(call, ctx, result_budget_chars=budget) for call in calls]
+            return [await self._run(call, ctx, budget, batch=True) for call in calls]
 
         results: list[ToolRun | None] = [None] * len(calls)
 
@@ -847,9 +904,7 @@ class ToolExecutor:
         for parallel, indices in segments:
             if not parallel:
                 for index in indices:
-                    results[index] = await self.run(
-                        call=calls[index], ctx=ctx, result_budget_chars=budget
-                    )
+                    results[index] = await self._run(calls[index], ctx, budget, batch=True)
                 continue
             # 可并行段内再按冲突键二次分组：同批内任意两个调用冲突键不相交。
             groups: list[list[int]] = []
@@ -885,7 +940,7 @@ class ToolExecutor:
             for group in groups:
                 if len(group) == 1:
                     index = group[0]
-                    results[index] = await self.run(calls[index], ctx, result_budget_chars=budget)
+                    results[index] = await self._run(calls[index], ctx, budget, batch=True)
                     continue
                 runs = await asyncio.gather(
                     *(self._run_gated(calls[index], ctx, budget) for index in group)
@@ -899,9 +954,9 @@ class ToolExecutor:
     ) -> ToolRun:
         """并行批次内执行：有并发上限时先取信号量，否则直接跑。"""
         if self._parallel_gate is None:
-            return await self.run(call, ctx, result_budget_chars=budget)
+            return await self._run(call, ctx, budget, batch=True)
         async with self._parallel_gate:
-            return await self.run(call, ctx, result_budget_chars=budget)
+            return await self._run(call, ctx, budget, batch=True)
 
     def _conflict_keys(self, call: ToolCallBlock) -> set[str]:
         """返回本次调用的**资源冲突键**集合；空集表示无副作用/边界不可判定。
@@ -962,6 +1017,8 @@ class ToolExecutor:
         if not safe:
             return False
         danger = self._effective_danger(definition, call.arguments)
+        if self._scheduled_origin and danger is not DangerLevel.READ:
+            return False
         if self._unattended_exec_guard and danger in (
             DangerLevel.EXEC,
             DangerLevel.DESTRUCTIVE,
@@ -1029,6 +1086,12 @@ class ToolExecutor:
             risk=decision.risk,
             task_id=decision.task_id,
             grant_id=decision.grant_id,
+            execution_root=self._approval_root() if self._approval_root else None,
+            source_member="定时任务" if self._scheduled_origin else "内置智能体",
+            source_session_id=self._scheduled_origin[1]
+            if self._scheduled_origin
+            else ctx.session_id,
+            schedule_trigger_id=self._scheduled_origin[0] if self._scheduled_origin else None,
         )
         if self._on_ask is not None:
             await self._on_ask(request)
@@ -1036,12 +1099,20 @@ class ToolExecutor:
             if self._approval_timeout <= 0:
                 result = await self._approver.approve(request)
             else:
+                request = request.model_copy(
+                    update={
+                        "wait_until": self._clock.now() + timedelta(seconds=self._approval_timeout),
+                        "wait_deadline": asyncio.get_running_loop().time() + self._approval_timeout,
+                    }
+                )
                 result = await asyncio.wait_for(
                     self._approver.approve(request), timeout=self._approval_timeout
                 )
         except TimeoutError:
             timeout_note = f"timed out after {self._approval_timeout}s"
-            await self._notify_decided(request, ApprovalOutcome(approved=False, note=timeout_note))
+            await self._notify_decided(
+                request, ApprovalOutcome(approved=False, note=timeout_note, blocked_by="expired")
+            )
             return (
                 _failed(
                     ErrorCode.TOOL_DENIED,
@@ -1049,8 +1120,14 @@ class ToolExecutor:
                 ),
                 _deny("approval timed out", decision.rule),
             )
-        except Cancelled:
-            raise
+        except Cancelled as exc:
+            if exc.token is not ctx.cancel:
+                raise
+            # 停止不是另一条审批决定（例如原审批已过期）；只确认本调用未执行。
+            return (
+                _failed(ErrorCode.TOOL_BLOCKED, "round stopped while waiting for approval"),
+                _deny("round stopped", "execution-validity-guard"),
+            )
         except Exception as exc:
             await self._notify_decided(
                 request, ApprovalOutcome(approved=False, note=f"approver failed: {exc}")
@@ -1060,6 +1137,17 @@ class ToolExecutor:
                 _deny("approver failed", decision.rule),
             )
         await self._notify_decided(request, result)
+        if result.blocked_by is not None:
+            reason = result.note or f"approval {result.blocked_by}"
+            return (
+                _failed(
+                    ErrorCode.TOOL_DENIED
+                    if result.blocked_by == "expired"
+                    else ErrorCode.TOOL_BLOCKED,
+                    f"approval for {definition.name}: {reason}",
+                ),
+                _deny(reason, decision.rule),
+            )
         if result.approved:
             return None
         return (
@@ -1279,7 +1367,10 @@ class ToolExecutor:
         重放守卫不会把它当作"已安全结束"的证明。
         """
 
+        entered = False
+
         async def invoke() -> ToolOutcome:
+            nonlocal entered
             # 原子执行准入：本协程由 `_guard` 调度的 task 首次步进时执行。
             # 前置校验（validity/terminal/irreversible）是同步判定；唯一的 await 点是
             # R06 准入 finalizer，其返回后会再跑一次同步守卫（FIX-07），保证
@@ -1324,21 +1415,23 @@ class ToolExecutor:
                 )
                 if admission is not None:
                     raise _AdmissionBlocked(admission)
-                # FIX-07/CLOSE-04 纵深防御：finalizer 返回到 handler 调用之间当前
-                # 没有可调度的 await 点（锁内复检已覆盖同一组条件），此复检用于
-                # 防御未来有人在中间插入 await。若在此失效：handler 确定未进入，
-                # 按未执行拒绝留痕（复检闭包已保证此窗口不扣额度，见上）。
-                blocked = self._validity_block(definition.name, ctx)
-                if blocked is not None:
-                    raise _ValidityBlocked(blocked)
-                terminal = self._task_terminal_block(ctx, task_id)
-                if terminal is not None:
-                    raise _ValidityBlocked(terminal)
+                # 定时限额调用的这道复检由 finalizer 在落盘后、仍能回滚的锁内执行。
+                # 锁外不能再取一次墙钟导致确定未执行却已扣款；到 handler 不得插入 await。
+                if self._scheduled_origin is None or decision.grant_id is None:
+                    blocked = self._validity_block(definition.name, ctx)
+                    if blocked is not None:
+                        raise _ValidityBlocked(blocked)
+                    terminal = self._task_terminal_block(ctx, task_id)
+                    if terminal is not None:
+                        raise _ValidityBlocked(terminal)
+            entered = True
             return await definition.handler(ctx, args)
 
         try:
             outcome = await self._guard(invoke(), definition, ctx.cancel)
-        except Cancelled:
+        except Cancelled as exc:
+            if not entered and exc.token is ctx.cancel:
+                raise _ValidityBlocked("round stopped before tool execution") from exc
             raise
         except _ValidityBlocked:
             raise
@@ -1382,7 +1475,7 @@ class ToolExecutor:
             done, _ = await asyncio.wait(
                 waiters, timeout=definition.timeout_s, return_when=asyncio.FIRST_COMPLETED
             )
-            if waiter in done:
+            if waiter in done and task not in done:
                 task.cancel()
                 with suppress(BaseException):
                     await task

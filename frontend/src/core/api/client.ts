@@ -28,6 +28,10 @@ import type {
   HeartbeatTaskDetail,
   InboxReceipt,
   JobsView,
+  LocalPlugin,
+  LocalPluginPreview,
+  LoginDevice,
+  OwnerSession,
   LlmContextEvents,
   LlmTraceDetail,
   LlmTraceDiff,
@@ -43,10 +47,13 @@ import type {
   ModelsView,
   ModelTestResult,
   NoticeAckResult,
+  InboxNotification,
   NoticeHistoryView,
   PendingQuestion,
   ProactiveDecisionView,
   ProactiveStatusView,
+  ProjectTaskInput,
+  ProjectTaskReceipt,
   RecoveryView,
   ReminderList,
   ReminderView,
@@ -63,7 +70,10 @@ import type {
   SkillError,
   SkillInfo,
   SubagentsView,
+  TaskHistoryEntry,
   TaskMemoryView,
+  TaskPolicy,
+  TaskRoundBudget,
   TasksPage,
   TaskViewRecord,
   ToolInfo,
@@ -77,120 +87,8 @@ import type {
   WorktreeInfo,
 } from '../contracts/types'
 
-/**
- * 后端返回的错误体形如 `{"detail": "..."}` 或
- * `{"detail": {"code": "GOAL_REVISION_MISMATCH", "message": "...", ...}}`。
- * 统一包一层带上状态码，结构化 detail 另存在 `detail` 与 `code` 上，供审批/核验的
- * 409 冲突分支做精确判断（不能靠匹配 message 文案）。
- */
-export class ApiError extends Error {
-  readonly status: number
-  readonly detail: unknown
-  readonly code: string | null
-
-  constructor(status: number, message: string, detail?: unknown) {
-    super(message)
-    this.name = 'ApiError'
-    this.status = status
-    this.detail = detail ?? null
-    this.code =
-      detail && typeof detail === 'object' && 'code' in detail
-        ? String((detail as { code?: unknown }).code)
-        : null
-  }
-}
-
-/** 从任意错误里取出给人看的一句话（ApiError 已自带可读 message）。 */
-export function errorText(err: unknown): string {
-  return err instanceof Error ? err.message : String(err)
-}
-
-/** 连不上后端时给用户的唯一一句话。`fetch` 自己的 "Failed to fetch" 什么也没说。 */
-export const OFFLINE_HINT =
-  '连不上后端：桌面端可能已退出，或重启后换了端口。刷新页面；还是不行就关掉这个窗口重新打开。'
-
-async function request<T>(path: string, init: RequestInit = {}): Promise<T> {
-  let response: Response
-  try {
-    response = await fetch(path, {
-      ...init,
-      headers: { 'Content-Type': 'application/json', ...(init.headers ?? {}) },
-    })
-  } catch {
-    // `fetch` 只在**连都没连上**时抛 TypeError。桌面端每次启动端口不同，
-    // 页面还停在上一轮的地址上就会这样——浏览器那句 "Failed to fetch"
-    // 既没说连的哪儿，也没说该怎么办，对使用者等于零信息。
-    throw new ApiError(0, OFFLINE_HINT)
-  }
-  if (!response.ok) throw await toApiError(response)
-  if (response.status === 204) return undefined as T
-  try {
-    return (await response.json()) as T
-  } catch {
-    // 旧后端没有 SPA 的 catch-all 之外的 FE-04 路由时，未知 GET 路径会落到静态回退页
-    // （200 + `index.html`）。这不是有效 API 应答：明确报「接口未提供/能力不可用」，
-    // 而不是把 `Unexpected token '<'` 抛给操作台。
-    throw new ApiError(
-      response.status,
-      '当前后端未提供该接口（能力不可用：旧后端不支持此路由，或该接口尚未上线）',
-      { code: ENDPOINT_UNAVAILABLE },
-    )
-  }
-}
-
-export interface ParsedApiErrorBody {
-  /** 错误体里的结构化 detail 或原始 body 文本，供 `ApiError.detail` 使用。 */
-  detail: unknown
-  /** 从错误体字段取出的可读文案；未匹配到字段时为 undefined（语音层据此按状态码兜底）。 */
-  message: string | undefined
-  /** 错误体里的 code：detail.code；语音层额外识别顶层 code。 */
-  code: string | null
-}
-
-/**
- * 纯解析错误响应体：`{"detail": "..."}` 或 `{"detail": {"code": "...", "message": "..."}}`。
- * `allowEnvelopeFields` 只给语音层开启顶层 `code/message` 识别，避免改变其它接口
- * 对非标准错误体的文案。
- */
-export function parseApiErrorBody(
-  body: string,
-  options: { allowEnvelopeFields?: boolean } = {},
-): ParsedApiErrorBody {
-  let detail: unknown = body
-  let message: string | undefined
-  let code: string | null = null
-  try {
-    const parsed = JSON.parse(body) as {
-      detail?: unknown
-      code?: unknown
-      message?: unknown
-    }
-    if (typeof parsed.detail === 'string') {
-      detail = parsed.detail
-      message = parsed.detail
-    } else if (parsed.detail && typeof parsed.detail === 'object') {
-      detail = parsed.detail
-      const fields = parsed.detail as { code?: unknown; message?: unknown }
-      if (typeof fields.code === 'string') code = fields.code
-      if (typeof fields.message === 'string') message = fields.message
-    }
-    if (options.allowEnvelopeFields) {
-      if (!code && typeof parsed.code === 'string') code = parsed.code
-      if (message === undefined && typeof parsed.message === 'string') message = parsed.message
-    }
-  } catch {
-    // 非 JSON 错误体（代理返回的 HTML）就用原文。
-    message = body
-  }
-  return { detail, message, code }
-}
-
-/** 把非 2xx 响应转成 ApiError；`/stream` 与 `/notices` 也复用它，保证错误文案一致。 */
-export async function toApiError(response: Response): Promise<ApiError> {
-  const body = await response.text()
-  const parsed = parseApiErrorBody(body)
-  return new ApiError(response.status, (parsed.message ?? body) || response.statusText, parsed.detail)
-}
+import { ApiError, ENDPOINT_UNAVAILABLE, request } from './request'
+export { ApiError, ENDPOINT_UNAVAILABLE, OFFLINE_HINT, errorText, parseApiErrorBody, toApiError, type ParsedApiErrorBody } from './request'
 
 /** 拼查询串：跳过 undefined / null / 空串，避免把 "undefined" 发给后端。 */
 function qs(params: Record<string, string | number | boolean | null | undefined>): string {
@@ -207,9 +105,6 @@ function qs(params: Record<string, string | number | boolean | null | undefined>
 export function isFeatureUnavailable(err: unknown): boolean {
   return err instanceof ApiError && err.status === 503 && err.code === 'FEATURE_UNAVAILABLE'
 }
-
-/** 非 2xx 的 HTML 回退页 / 200 的 SPA 回退页：说明该路由在当前后端不存在。 */
-export const ENDPOINT_UNAVAILABLE = 'ENDPOINT_UNAVAILABLE'
 
 /** 接口不支持（旧后端缺路由、未上线接口或明确 503 未装配）：界面应如实降级而非报原始解析错。 */
 export function isEndpointUnavailable(err: unknown): boolean {
@@ -288,6 +183,15 @@ export interface EnvVarView {
 }
 
 export const api = {
+  identity: () => request<OwnerSession>('/api/auth/session', { cache: 'no-store' }),
+  pairDevice: (code: string, name: string) => request<OwnerSession>('/api/auth/session', {
+    method: 'POST', body: JSON.stringify({ code, device_name: name }),
+  }),
+  logout: () => request<void>('/api/auth/session', { method: 'DELETE' }),
+  pairCode: () => request<{ code: string; expires_in: number }>('/api/auth/pair-codes', { method: 'POST' }),
+  loginDevices: () => request<{ current_id: string; devices: LoginDevice[] }>('/api/auth/devices', { cache: 'no-store' }),
+  revokeDevice: (id: string) => request<void>(`/api/auth/devices/${encodeURIComponent(id)}/revoke`, { method: 'POST' }),
+
   listSessions: () => request<SessionMeta[]>('/sessions'),
 
   /**
@@ -491,7 +395,7 @@ export const api = {
     }),
 
   /** 跨会话任务聚合（后端有界扫描 + 偏移分页；旧后端 404 → 调用方回退）。 */
-  tasks: (params: { status?: string; goalId?: string; limit?: number; cursor?: string } = {}) =>
+  tasks: (params: { status?: string; goalId?: string; limit?: number; cursor?: string } = {}, signal?: AbortSignal) =>
     request<TasksPage>(
       `/task-views${qs({
         status: params.status,
@@ -499,12 +403,28 @@ export const api = {
         limit: params.limit,
         cursor: params.cursor,
       })}`,
+      { signal, cache: 'no-store' },
     ),
 
+  taskPolicy: () => request<TaskPolicy>('/settings/effective', {
+    cache: 'no-store', signal: AbortSignal.timeout(15000),
+  }),
+
+  createTask: (input: ProjectTaskInput) => request<{ task: ProjectTaskReceipt }>('/tasks', {
+    method: 'POST', body: JSON.stringify(input), signal: AbortSignal.timeout(30000),
+  }),
+
   /** 单条任务视图：`taskId` 为正式任务 ID；兼容 `goal:<session_id>` 只读投影。 */
-  task: (taskId: string) =>
+  task: (taskId: string, signal?: AbortSignal) =>
     request<TaskViewRecord & { recovery?: RecoveryView }>(
       `/task-views/${encodeURIComponent(taskId)}`,
+      { signal, cache: 'no-store' },
+    ),
+
+  taskHistory: (taskId: string, signal?: AbortSignal) =>
+    request<{ history: TaskHistoryEntry[] }>(
+      `/tasks/${encodeURIComponent(taskId)}/history`,
+      { signal, cache: 'no-store' },
     ),
 
   /** 按 task_id 控制统一任务（暂停/恢复/取消/归档）。 */
@@ -516,6 +436,14 @@ export const api = {
     request<{ task: unknown; cancellation?: unknown }>(
       `/tasks/${encodeURIComponent(taskId)}/control/${action}`,
       { method: 'POST', body: JSON.stringify({ reason: reason ?? '' }) },
+    ),
+
+  extendTaskBudget: (id: string, revision: number, additional: number) =>
+    request<{ task: { id: string; revision: number; status: string; round_budget: TaskRoundBudget } }>(
+      `/tasks/${encodeURIComponent(id)}/round-budget`, {
+        method: 'POST', signal: AbortSignal.timeout(30000),
+        body: JSON.stringify({ expected_revision: revision, additional_rounds: additional }),
+      },
     ),
 
   /** 按 task_id 修改任务书（改要求，expected_revision 做 CAS）。 */
@@ -608,15 +536,26 @@ export const api = {
   runtimeInfo: (signal?: AbortSignal) =>
     request<RuntimeInfo>('/runtime/info', { signal }),
 
+  notifications: (signal?: AbortSignal) =>
+    request<InboxNotification[]>('/notifications', { signal, cache: 'no-store' }),
+
+  markNotificationRead: (id: string, read: boolean) =>
+    request<{ ok: boolean }>(`/notifications/${encodeURIComponent(id)}/feedback`, {
+      method: 'POST',
+      signal: AbortSignal.timeout(20000),
+      body: JSON.stringify({ action: read ? 'mark_read' : 'mark_unread' }),
+    }),
+
   noticesHistory: (params: { since?: number; limit?: number } = {}, signal?: AbortSignal) =>
     request<NoticeHistoryView>(
       `/notices/history${qs({ since: params.since, limit: params.limit })}`,
-      { signal },
+      { signal, cache: 'no-store' },
     ),
 
   ackNotices: (lastId?: number) =>
     request<NoticeAckResult>('/notices/ack', {
       method: 'POST',
+      signal: AbortSignal.timeout(20000),
       body: JSON.stringify({ last_id: lastId ?? null }),
     }),
 
@@ -945,12 +884,23 @@ export const api = {
     ),
 
   approvals: (id: string) =>
-    request<ApprovalRequest[]>(`/sessions/${encodeURIComponent(id)}/approvals`),
+    request<ApprovalRequest[]>(`/sessions/${encodeURIComponent(id)}/approvals`, { cache: 'no-store', signal: AbortSignal.timeout(15000) }),
+
+  /** 仅取白名单产品投影；精确回查也用相同列表契约，但必须验证恰好返回原记录。 */
+  approvalRecords: (id?: string) => request<ApprovalRequest[]>(
+    `/authz/approvals?product=true${id === undefined ? '' : `&record_id=${encodeURIComponent(id)}`}`,
+    { cache: 'no-store', signal: AbortSignal.timeout(15000) },
+  ),
+  decideRecord: (id: string, version: number, approved: boolean) =>
+    request<{ resolved: boolean; approval_id: string }>(
+      `/authz/approvals/${encodeURIComponent(id)}/decide`,
+      { method: 'POST', body: JSON.stringify({ approved, scope: 'once', version }), signal: AbortSignal.timeout(20000) },
+    ),
 
   decide: (id: string, callId: string, approved: boolean, note?: string) =>
-    request<{ resolved: boolean }>(
+    request<{ resolved: boolean; approval_id?: string }>(
       `/sessions/${encodeURIComponent(id)}/approvals/${encodeURIComponent(callId)}`,
-      { method: 'POST', body: JSON.stringify({ approved, note: note ?? null }) },
+      { method: 'POST', body: JSON.stringify({ approved, note: note ?? null }), signal: AbortSignal.timeout(20000) },
     ),
 
   /** P1-B `ask_user`：该会话当前待答的结构化问题（前端轮询；与审批分表）。 */
@@ -1051,6 +1001,17 @@ export const api = {
 
   /** 统一扩展能力视图：Skill 与 MCP 的启停/状态（旧后端无此端点时调用方需如实降级）。 */
   extensions: () => request<ExtensionsStatus>('/extensions'),
+  plugins: () => request<LocalPlugin[]>('/plugins'),
+  previewPlugin: (path: string) => request<LocalPluginPreview>('/plugins/preview', {
+    method: 'POST', body: JSON.stringify({ path }),
+  }),
+  installPlugin: (path: string, trusted: boolean) => request<LocalPlugin>('/plugins/install', {
+    method: 'POST', body: JSON.stringify({ path, trusted }),
+  }),
+  uninstallPlugin: (id: string) => request<{ ok: boolean; data_preserved: boolean; warning?: string | null }>(`/plugins/${encodeURIComponent(id)}`, { method: 'DELETE' }),
+  callPlugin: (id: string, tool: string, args: Record<string, unknown>) => request<{ text: string; is_error: boolean }>(`/plugins/${encodeURIComponent(id)}/call`, {
+    method: 'POST', body: JSON.stringify({ tool, arguments: args }),
+  }),
 
   workspaces: () => request<WorkspacesView>('/workspaces'),
 
@@ -1074,6 +1035,13 @@ export const api = {
     request<WorkspacesView>('/workspaces', {
       method: 'DELETE',
       body: JSON.stringify({ path }),
+    }),
+
+  /** 永久删除工作区目录及全部内容；仅在用户确认完整路径后调用。 */
+  deleteWorkspace: (path: string) =>
+    request<WorkspacesView>('/workspaces/delete', {
+      method: 'POST',
+      body: JSON.stringify({ path, confirm_path: path }),
     }),
 
   /** 恢复已隐藏的候选；path 省略时恢复全部。 */
@@ -1115,8 +1083,8 @@ export const api = {
     ),
 
   /** 工具附图（read_image / read_video 抽帧）只读预览：只回工作区与抽帧目录内的图片。 */
-  mediaFile: (path: string) =>
-    request<FilePreview>(`/media/file?path=${encodeURIComponent(path)}`),
+  mediaFile: (path: string, sessionId?: string | null) =>
+    request<FilePreview>(`/media/file?path=${encodeURIComponent(path)}${sessionId ? `&session_id=${encodeURIComponent(sessionId)}` : ''}`),
 
   /** 受限环境变量：列表/创建只含名称、描述与是否已填值，永不返回值。 */
   envList: () => request<{ count: number; variables: EnvVarView[] }>('/env'),

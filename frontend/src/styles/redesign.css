@@ -2128,23 +2128,23 @@
   color: var(--ink-3);
 }
 
-/* 工作区候选右键菜单：二次确认用朱砂色，说明只隐藏不删磁盘 */
+/* 工作区候选右键菜单：永久删除使用危险色，并提示不可撤销 */
 .wsctx {
   min-width: 210px;
 }
 
-.wsctx__hide.is-confirm {
+.wsctx__delete:not(:disabled) {
   background: var(--seal-soft);
   color: var(--danger);
 }
 
-.wsctx__hide.is-confirm:hover,
-.wsctx__hide.is-confirm:focus-visible {
+.wsctx__delete:not(:disabled):hover,
+.wsctx__delete:not(:disabled):focus-visible {
   background: var(--seal-soft);
   color: var(--danger);
 }
 
-.wsctx__hide.is-confirm svg {
+.wsctx__delete:not(:disabled) svg {
   color: var(--danger);
 }
 

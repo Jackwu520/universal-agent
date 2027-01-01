@@ -67,7 +67,7 @@ async def test_hide_removes_option_without_touching_disk_or_paths(
         app = create_app(_settings(a, b), runtime=runtime)
         with TestClient(app, client=("127.0.0.1", 50000)) as client:
             headers = _headers(app)
-            before = client.get("/workspaces").json()
+            before = client.get("/workspaces", headers=_headers(app)).json()
             assert before["hidden"] == []
             assert {item["path"] for item in before["options"]} >= {str(a), str(b), str(c)}
             paths_before = json.loads(
@@ -91,7 +91,7 @@ async def test_hide_removes_option_without_touching_disk_or_paths(
             assert str(b) in stored["hidden"]
             assert b.is_dir() and marker.read_text(encoding="utf-8") == "untouched"
             # 隐藏后不能以该目录新建项目会话
-            rejected = client.post("/sessions", json={"personal": False, "workspace_root": str(b)})
+            rejected = client.post("/sessions", headers=headers, json={"personal": False, "workspace_root": str(b)})
             assert rejected.status_code == 400
     finally:
         await runtime.close()
@@ -152,7 +152,7 @@ async def test_current_execution_root_cannot_be_hidden(
             )
             assert rejected.status_code == 400
             assert "当前执行根不能从候选列表隐藏" in rejected.text
-            assert str(a) in {item["path"] for item in client.get("/workspaces").json()["options"]}
+            assert str(a) in {item["path"] for item in client.get("/workspaces", headers=_headers(app)).json()["options"]}
     finally:
         await runtime.close()
 
@@ -171,7 +171,7 @@ async def test_readd_hidden_path_clears_hidden(
             headers = _headers(app)
             added = client.post("/workspaces", headers=headers, json={"path": str(c)})
             assert added.status_code == 200, added.text
-            view = client.get("/workspaces").json()
+            view = client.get("/workspaces", headers=_headers(app)).json()
             assert str(c) in {item["path"] for item in view["options"]}
             assert str(b) in {item["path"] for item in view["hidden"]}
             assert str(c) not in {item["path"] for item in view["hidden"]}

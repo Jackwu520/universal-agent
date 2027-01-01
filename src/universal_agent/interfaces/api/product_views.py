@@ -6,16 +6,22 @@
 
 from __future__ import annotations
 
-from collections.abc import Iterator
+from collections import Counter
+from collections.abc import Iterator, Sequence
 from datetime import UTC, datetime
+from pathlib import Path
 from typing import Any
 
 from universal_agent.agent.loop import AgentStatus
 from universal_agent.interfaces.api.common import session_workspace
 from universal_agent.interfaces.api.product_support import iso_ts, redact_value
+from universal_agent.kernel.execution import ToolExecution
+from universal_agent.kernel.task import TaskActor, TaskRunState, UnifiedTask, UnifiedTaskStatus
 from universal_agent.kernel.text import clip_text
 from universal_agent.memory.store import MemoryRecord
-from universal_agent.session.events import SessionEventType, event_message_text_parts
+from universal_agent.session.events import SessionEvent, SessionEventType, event_message_text_parts
+from universal_agent.session.evidence import TurnEvidence, evidence_in_session, turns_of_task
+from universal_agent.session.log import SessionLog
 from universal_agent.task.driver import (
     TaskAssessment,
     TaskStatus,
@@ -23,8 +29,21 @@ from universal_agent.task.driver import (
     recovery_notes,
     verify_completion,
 )
+from universal_agent.task.service import (
+    TERMINAL,
+    can_pause_task,
+    can_resume_task,
+    current_step_failure,
+)
 from universal_agent.task.verification import shell_sandbox_of
 from universal_agent.tool.definitions.delete import delete_command_hint
+from universal_agent.tool.execution.changes import (
+    APPLIED,
+    DISCARDED,
+    PENDING,
+    REVERTED,
+    ChangeJournal,
+)
 
 _CLIP = 400
 
@@ -35,8 +54,7 @@ def open_turn_no(events: Any) -> int | None:
     for event in events:
         if event.type is SessionEventType.TURN_START:
             raw = event.data.get("turn")
-            if isinstance(raw, int):
-                open_turn = raw
+            open_turn = raw if type(raw) is int and raw > 0 else None
         elif event.type is SessionEventType.TURN_END:
             open_turn = None
     return open_turn
@@ -253,24 +271,32 @@ def _state_text(value: Any) -> str:
     return text or "unknown"
 
 
-def unified_task_actions(task: Any) -> dict[str, bool]:
+def unified_task_actions(task: UnifiedTask, *, busy: bool = False) -> dict[str, bool]:
     """从 UnifiedTask 的四态派生动作：终态冻结，其余按业务相位给出。
 
     正式任务的裁决只看 task_id 对应的 UnifiedTask，不再看会话 Goal 相位。
     """
-    status = _state_text(getattr(task, "status", None))
-    verification = getattr(task, "verification", None)
-    verified = bool(getattr(verification, "verified", False))
-    terminal = status in ("completed", "cancelled", "archived")
+    status = task.status
+    review = (
+        not busy
+        and not (task.verification and task.verification.verified)
+        and (
+            status is UnifiedTaskStatus.COMPLETED
+            or (status is UnifiedTaskStatus.ACTIVE and task.run_state == TaskRunState.WAIT_VERIFY)
+        )
+    )
     return {
-        "pause": status in ("pending", "active"),
-        "resume": status in ("paused", "blocked"),
-        "cancel": not terminal,
+        "pause": can_pause_task(task),
+        "resume": can_resume_task(task),
+        "extend_rounds": status is UnifiedTaskStatus.PAUSED
+        and not task.dispatch_pending
+        and not busy,
+        "cancel": status not in TERMINAL,
         "archive": status in ("completed", "cancelled"),
         "amend": status not in ("cancelled", "archived"),
-        "verify": status in ("active", "paused", "blocked") and not verified,
-        "confirm": status in ("active", "paused", "blocked") and not verified,
-        "reverify": status == "completed" and not verified,
+        "verify": review,
+        "confirm": review,
+        "reverify": review and bool(task.brief.acceptance),
         # 兼容字段：统一任务不按会话轮次/驱动裁决。
         "clear": False,
         "cancel_turn": False,
@@ -278,53 +304,309 @@ def unified_task_actions(task: Any) -> dict[str, bool]:
     }
 
 
+_TRACE_TURNS = 10
+_TRACE_CALLS = 10
+_CHANGE_CREATORS = ("write_file", "edit_file", "propose_patch")
+_CHANGE_REFERENCES = ("apply_change", "revert_change")
+_TRACE_TOOLS = (
+    *_CHANGE_CREATORS,
+    *_CHANGE_REFERENCES,
+    "read_file",
+    "list_dir",
+    "glob",
+    "grep",
+    "shell",
+)
+
+
+def _trace_outcome(result: SessionEvent | None) -> str:
+    if result is None:
+        return "unmatched"
+    execution = result.data.get("execution")
+    if execution in (ToolExecution.NOT_EXECUTED, ToolExecution.PARTIAL):
+        return str(execution)
+    message = result.data.get("message")
+    if execution != ToolExecution.EXECUTED or not isinstance(message, dict):
+        return "unknown"
+    error = message.get("is_error")
+    code = result.data.get("code")
+    if error is True:
+        return "failed"
+    return "success" if error is False and code in (None, "OK") else "unknown"
+
+
+def _change_id(result: SessionEvent | None) -> str | None:
+    value = result.tool_result_value() if result else None
+    key = value.get("change_id") if value else None
+    return key if isinstance(key, str) and key else None
+
+
+def _refers_to(call: SessionEvent, result: SessionEvent, key: str) -> bool:
+    args = result.data.get("arguments", call.data.get("arguments"))
+    return (
+        call.data.get("name") in _CHANGE_REFERENCES
+        and call.data.get("danger") == "write"
+        and isinstance(args, dict)
+        and args.get("change_id") == key
+    )
+
+
+def _change_sources(
+    events: Sequence[SessionEvent], history: Sequence[TurnEvidence], task_id: str
+) -> dict[str, tuple[SessionEvent, SessionEvent]]:
+    """全日志先计入所有声明；只有已严格配对、目标一致的引用才能抵消自己。"""
+    claims = Counter(key for event in events if (key := _change_id(event)))
+    sources = {}
+    for turn in history:
+        for call, result in turn.calls_with_results():
+            key = _change_id(result)
+            if not key or result is None:
+                continue
+            if _refers_to(call, result, key):
+                claims[key] -= 1
+            elif (
+                turn.task_id == task_id
+                and call.data.get("name") in _CHANGE_CREATORS
+                and call.data.get("danger") == "write"
+                and _trace_outcome(result) == "success"
+            ):
+                sources[key] = (call, result)
+    return {key: pair for key, pair in sources.items() if claims[key] == 1}
+
+
+def _source_status(
+    journal: ChangeJournal,
+    root: Path,
+    sid: str,
+    key: str,
+    origin: SessionEvent,
+    created: SessionEvent,
+) -> str | None:
+    """核对唯一来源与台账，读取失败与无法确认同样处理。"""
+    try:
+        entry = journal.get(key)
+    except (OSError, ValueError):
+        return None
+    if (
+        entry is None
+        or entry.id != key
+        or entry.session_id != sid
+        or entry.tool != origin.data.get("name")
+        or entry.workspace_root != str(root)
+        or entry.status not in (PENDING, APPLIED, DISCARDED, REVERTED)
+        or not isinstance(entry.path, str)
+        or not entry.path
+    ):
+        return None
+    if entry.tool == "propose_patch":
+        if (created.tool_result_value() or {}).get("status") != PENDING:
+            return None
+    elif entry.status not in (APPLIED, REVERTED):
+        return None
+    # 历史关联只作词法全路径核对，不按今天的符号链接或项目文件重建历史。
+    target = created.data.get("arguments", origin.data.get("arguments"))
+    path = target.get("path") if isinstance(target, dict) else None
+    rel = Path(entry.path)
+    if (
+        origin.data.get("target_args") != ["path"]
+        or not isinstance(path, str)
+        or not path
+        or rel.anchor
+        or ".." in rel.parts
+        or not rel.parts
+        or root / path != root / rel
+    ):
+        return None
+    return entry.status
+
+
+def _matches_reference(
+    call: SessionEvent, result: SessionEvent, key: str, status: str, creator: SessionEvent
+) -> bool:
+    if not _refers_to(call, result, key):
+        return False
+    value = result.tool_result_value() or {}
+    proposal = creator.data.get("name") == "propose_patch"
+    if call.data.get("name") == "apply_change":
+        # 应用成功后还可能再次撤销，但不能回到 pending 或被丢弃。
+        return (
+            proposal
+            and value.get("applied") is True
+            and value.get("status") == APPLIED
+            and status in (APPLIED, REVERTED)
+        )
+    if value.get("status") != status:
+        return False
+    if status == DISCARDED:
+        return proposal and value.get("discarded") is True and value.get("reverted") is False
+    return status == REVERTED and value.get("reverted") is True and not value.get("discarded")
+
+
+def serialize_execution_trace(
+    task_id: str,
+    session_id: str,
+    log: SessionLog,
+    journal: ChangeJournal | None,
+    root: Path | None,
+) -> dict[str, Any] | None:
+    """授权主会话的单读补充。只返回序号、闭集类别及核对过的变更号。"""
+    events = log.events
+    if (
+        str(log.session_id) != session_id
+        or log.meta.session_id != session_id
+        or any(
+            e.type is SessionEventType.SESSION_CREATED and e.data.get("session_id") != session_id
+            for e in events
+        )
+    ):
+        return None
+    session = list(evidence_in_session(events, formal_id=task_id))
+    history = [turn for turn in session if turn.task_id == task_id]
+    sources = _change_sources(events, session, task_id) if history and journal and root else {}
+    statuses: dict[str, str | None] = {}
+
+    def change_for(call: SessionEvent, result: SessionEvent) -> str | None:
+        key = _change_id(result)
+        if not key or key not in sources or journal is None or root is None:
+            return None
+        origin, created = sources[key]
+        # 只为显示窗口内的变更点读，每个号（包括失败）在本次详情中最多读一次。
+        if key not in statuses:
+            statuses[key] = _source_status(journal, root, session_id, key, origin, created)
+        status = statuses[key]
+        if not status:
+            return None
+        if origin is call or (
+            created.seq < call.seq and _matches_reference(call, result, key, status, origin)
+        ):
+            return key
+        return None
+
+    turns = []
+    truncated = len(history) > _TRACE_TURNS
+    for item in history[-_TRACE_TURNS:]:
+        tools = []
+        pairs = list(item.calls_with_results())
+        truncated |= len(pairs) > _TRACE_CALLS
+        for call, result in pairs[-_TRACE_CALLS:]:
+            name = call.data.get("name")
+            outcome = _trace_outcome(result)
+            tools.append(
+                {
+                    "step": call.data["step"],
+                    "call_seq": call.seq,
+                    "tool": name if name in _TRACE_TOOLS else "other",
+                    "result_seq": result.seq if result else None,
+                    "outcome": outcome,
+                    "change_id": change_for(call, result)
+                    if result is not None and outcome == "success"
+                    else None,
+                }
+            )
+        turns.append({"turn": item.turn, "end_reason": item.end_reason, "tools": tools})
+    return {"task_id": task_id, "session_id": session_id, "truncated": truncated, "turns": turns}
+
+
 def serialize_unified_task_view(
-    task: Any,
+    task: UnifiedTask,
     runtime: Any,
     state: Any,
     *,
     session_ids: list[str] | None = None,
     log: Any | None = None,
-    assessment: TaskAssessment | None = None,
 ) -> dict[str, Any]:
     """正式任务的一条任务中心记录：身份与四态来自 UnifiedTask，会话字段只作兼容投影。
 
     一个 UnifiedTask 恒定输出一条；`primary_session_id` 为空的合法任务照样展示。
     """
-    base = serialize_task(runtime, state, log, assessment=assessment) if log is not None else {}
-    primary = getattr(getattr(task, "links", None), "primary_session_id", None)
+    # 同一会话可有多个任务，不能用会话当前 Goal 的核验、阻塞、轮次或审批填空。
+    primary = task.links.primary_session_id
     linked = list(dict.fromkeys(([primary] if primary else []) + list(session_ids or [])))
     sid = primary or (linked[0] if linked else "")
-    verification = getattr(task, "verification", None)
-    verified = bool(getattr(verification, "verified", False))
-    if verification is None:
-        vstate = "unknown"
-    else:
-        vstate = "verified" if verified else "unverified"
-    record: dict[str, Any] = dict(base)
-    record.update(
-        {
-            # 裁决字段：以 task_id 为唯一身份。
-            "task_id": task.id,
-            "source": "unified",
-            "primary_session_id": primary,
-            "session_ids": linked,
-            "status": _state_text(getattr(task, "status", None)),
-            "verification": vstate,
-            "run_state": _state_text(getattr(task, "run_state", None)),
-            "notify_state": _state_text(getattr(task, "notify_state", None)),
-            "requirements_version": getattr(task, "requirements_version", None),
-            "name": getattr(task, "name", "") or sid,
-            "description": getattr(task, "description", "") or "",
-            "objective": getattr(getattr(task, "brief", None), "objective", None),
-            "revision": getattr(task, "revision", None),
-            "actions": unified_task_actions(task),
-            # 兼容字段：保留旧会话视角的 session_id 等，但不再参与裁决。
-            "session_id": sid,
-        }
+    # DAG 的受阻节点不妨碍独立节点继续执行、等待审批。
+    live = task.status not in TERMINAL and task.status is not UnifiedTaskStatus.PAUSED
+    turns = turns_of_task(log.events, task.id, formal=True) if log is not None else []
+    open_turn = open_turn_no(log.events) if log is not None and turns and live else None
+    if open_turn not in turns:
+        open_turn = None
+    running = open_turn is not None and _running(state, sid)
+    pending = 0
+    if primary and live:
+        now = runtime.clock.now()
+        pending = sum(
+            1
+            for approval in state.broker.pending(primary)
+            if approval.task_id == task.id
+            and (approval.expires_at is None or approval.expires_at > now)
+        )
+    verification = task.verification
+    verified = bool(
+        verification and verification.verified and verification.source is not TaskActor.MODEL
     )
-    if getattr(task, "updated_at", None):
-        record["updated_at"] = task.updated_at
+    vstate = None if verification is None else ("verified" if verified else "unverified")
+    projection: TaskStatus | None = None
+    reason = blocker = None
+    if task.status is UnifiedTaskStatus.BLOCKED:
+        projection = TaskStatus.BLOCKED
+        failure = current_step_failure(task)
+        if failure:
+            step, interrupted = failure
+            # 仅展示步骤标识，不透传可能包含工具参数或凭据的错误原文。
+            blocker = f"步骤 {step.id}"
+            if interrupted:
+                projection = TaskStatus.NEEDS_REPAIR
+                reason = f"{blocker} 在服务重启时中断，结果未知。请先核对执行记录，不会自动重试。"
+            else:
+                reason = f"{blocker} 执行失败，请核对执行记录。"
+    elif task.status is UnifiedTaskStatus.COMPLETED:
+        projection = TaskStatus.COMPLETE if verified else TaskStatus.UNVERIFIED
+    elif task.status is UnifiedTaskStatus.PAUSED:
+        projection = TaskStatus.PAUSED
+        if task.round_budget.exhausted:
+            reason = "任务总轮数已用完，请核对执行记录后追加。"
+    elif live:
+        projection = TaskStatus.ACTIVE
+    record: dict[str, Any] = {
+        "task_id": task.id,
+        "source": "unified",
+        "primary_session_id": primary,
+        "session_ids": linked,
+        "session_id": sid,
+        "status": task.status.value,
+        "verification": vstate or "unknown",
+        "run_state": _state_text(task.run_state),
+        "notify_state": _state_text(task.notify_state),
+        "requirements_version": task.requirements_version,
+        "name": task.name,
+        "description": task.description,
+        "objective": task.brief.objective,
+        "revision": task.revision,
+        "actions": unified_task_actions(task, busy=running or pending > 0),
+        "title": task.name,
+        "cwd": task.links.workspace or (log.meta.cwd if log is not None else None),
+        "parent_session": None,
+        "created_at": task.created_at,
+        "updated_at": task.updated_at,
+        "task_status": _state_text(projection),
+        "goal_id": None,
+        "phase": None,
+        "drivable": False,
+        "reason": reason,
+        "round_no": turns[-1] if turns else None,
+        "max_rounds": None,
+        "rounds_started": len(turns),
+        "round_budget": task.round_budget.model_dump(mode="json"),
+        "operation_mode": task.operation_mode.value,
+        "blocker": blocker,
+        "completion_verified": None if verification is None else verified,
+        "verification_state": vstate,
+        "verification_source": verification.source.value if verification else None,
+        "verification_reason": verification.reason if verification else None,
+        "pending_approvals": pending,
+        "running": running,
+        "driver_inflight": open_turn is not None and _driver_inflight(state, sid),
+        "open_turn": open_turn,
+    }
     # FIX-05：原任务书摘要，前端变更确认卡片用它与提案 patch 对照（原要求 → 新要求）。
     brief = getattr(task, "brief", None)
     if brief is not None:
@@ -344,30 +626,6 @@ def serialize_unified_task_view(
                 for c in getattr(brief, "acceptance", []) or []
             ],
         }
-    defaults: dict[str, Any] = {
-        "title": record["name"],
-        "cwd": None,
-        "parent_session": None,
-        "created_at": getattr(task, "created_at", "") or "",
-        "updated_at": getattr(task, "updated_at", "") or "",
-        "task_status": "unknown",
-        "phase": None,
-        "drivable": False,
-        "reason": None,
-        "round_no": None,
-        "max_rounds": None,
-        "rounds_started": 0,
-        "blocker": None,
-        "completion_verified": None if verification is None else verified,
-        "verification_source": None,
-        "verification_reason": getattr(verification, "reason", None),
-        "pending_approvals": 0,
-        "running": False,
-        "driver_inflight": False,
-        "open_turn": None,
-    }
-    for key, value in defaults.items():
-        record.setdefault(key, value)
     # FIX-05：把待确认的任务要求变更提案带给前端（脱敏：不含 confirm_token），
     # 用户在任务中心直接确认/拒绝，不再要求手工构造 PATCH 或复制 CONFIRM:<token>。
     # CLOSE-03：同时带出 proposal_hash（校验指纹，非机密）——前端确认/拒绝时回传，
@@ -674,6 +932,7 @@ __all__ = [
     "recovery_view",
     "reverify_goal",
     "sanitize_event_data",
+    "serialize_execution_trace",
     "serialize_experience",
     "serialize_legacy_goal_view",
     "serialize_memory",

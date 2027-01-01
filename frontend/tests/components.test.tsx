@@ -1,5 +1,5 @@
 import { useState } from 'react'
-import { fireEvent, render, screen, waitFor, within } from '@testing-library/react'
+import { act, fireEvent, render, screen, waitFor, within } from '@testing-library/react'
 import userEvent from '@testing-library/user-event'
 import { beforeEach, describe, expect, it, vi } from 'vitest'
 
@@ -16,6 +16,7 @@ import type {
 import { DEFAULT_APPEARANCE, type AppearanceConfig } from '../src/core/state/theme'
 
 const apiMocks = vi.hoisted(() => ({
+  uploadAttachment: vi.fn(),
   workspaces: vi.fn(),
   switchWorkspace: vi.fn(),
   pickWorkspaceFolder: vi.fn(),
@@ -77,6 +78,7 @@ import { AvatarStage } from '../src/avatar/AvatarStage'
 import { ApiError } from '../src/core/api/client'
 import { ApprovalDialog } from '../src/features/chat/ApprovalDialog'
 import { Composer } from '../src/features/chat/Composer'
+import { TextDrafts } from '../src/features/chat/textDrafts'
 import { filterPalette, skillItems, slashQuery } from '../src/features/chat/SlashPalette'
 import { NewSessionDialog } from '../src/features/chat/NewSessionDialog'
 import { SessionWorkspaceDialog } from '../src/features/chat/SessionWorkspaceDialog'
@@ -103,6 +105,7 @@ const xtermMock = vi.hoisted(() => {
       this.writes.push(data)
     })
     clear = vi.fn()
+    paste = vi.fn()
     focus = vi.fn()
     dispose = vi.fn()
     loadAddon = vi.fn()
@@ -133,6 +136,39 @@ const xtermMock = vi.hoisted(() => {
     FakeFitAddon,
   }
 })
+
+class FakeSocket {
+  static readonly CONNECTING = 0
+  static readonly OPEN = 1
+  static readonly CLOSING = 2
+  static readonly CLOSED = 3
+  static readonly instances: FakeSocket[] = []
+  readonly url: string
+  readyState = 0
+  binaryType = 'blob'
+  sent: string[] = []
+  onmessage: ((event: { data: unknown }) => void) | null = null
+  onerror: (() => void) | null = null
+  onclose: (() => void) | null = null
+  constructor(url: string) {
+    this.url = url
+    FakeSocket.instances.push(this)
+  }
+  send(data: string) {
+    this.sent.push(data)
+  }
+  close() {
+    this.readyState = 3
+  }
+  emit(frame: unknown) {
+    this.onmessage?.({
+      data: typeof frame === 'string' ? frame : JSON.stringify(frame),
+    })
+  }
+  emitBytes(buffer: ArrayBuffer) {
+    this.onmessage?.({ data: buffer })
+  }
+}
 
 vi.mock('@xterm/xterm', () => ({ Terminal: xtermMock.FakeTerminal }))
 vi.mock('@xterm/addon-fit', () => ({ FitAddon: xtermMock.FakeFitAddon }))
@@ -289,6 +325,7 @@ describe('AvatarStage / Composer（阿墨与输入台）', () => {
     const onSend = vi.fn()
     render(
       <Composer
+        sessionId={null}
         streaming={false}
         disabled={false}
         permission="ask"
@@ -316,6 +353,7 @@ describe('AvatarStage / Composer（阿墨与输入台）', () => {
     const onStop = vi.fn()
     render(
       <Composer
+        sessionId={null}
         streaming
         disabled={false}
         permission="ask"
@@ -343,6 +381,7 @@ describe('AvatarStage / Composer（阿墨与输入台）', () => {
     apiMocks.usage.mockResolvedValue(USAGE)
     render(
       <Composer
+        sessionId={null}
         streaming={false}
         disabled={false}
         permission="ask"
@@ -727,6 +766,7 @@ describe('InspectorPanel（右侧检视面板）', () => {
       status: 'ok' as const,
       content: 'ok',
       widgets: [],
+      images: [],
       value: null,
       durationMs: 18,
       decision: '',
@@ -741,6 +781,7 @@ describe('InspectorPanel（右侧检视面板）', () => {
       status: 'running' as const,
       content: '',
       widgets: [],
+      images: [],
       value: null,
       durationMs: 0,
       decision: '',
@@ -991,38 +1032,6 @@ describe('InspectorPanel（右侧检视面板）', () => {
     const user = userEvent.setup()
     xtermMock.instances.length = 0
     xtermMock.fits.length = 0
-    class FakeSocket {
-      static readonly CONNECTING = 0
-      static readonly OPEN = 1
-      static readonly CLOSING = 2
-      static readonly CLOSED = 3
-      static readonly instances: FakeSocket[] = []
-      readonly url: string
-      readyState = 0
-      binaryType = 'blob'
-      sent: string[] = []
-      onmessage: ((event: { data: unknown }) => void) | null = null
-      onerror: (() => void) | null = null
-      onclose: (() => void) | null = null
-      constructor(url: string) {
-        this.url = url
-        FakeSocket.instances.push(this)
-      }
-      send(data: string) {
-        this.sent.push(data)
-      }
-      close() {
-        this.readyState = 3
-      }
-      emit(frame: unknown) {
-        this.onmessage?.({
-          data: typeof frame === 'string' ? frame : JSON.stringify(frame),
-        })
-      }
-      emitBytes(buffer: ArrayBuffer) {
-        this.onmessage?.({ data: buffer })
-      }
-    }
     FakeSocket.instances.length = 0
     vi.stubGlobal('WebSocket', FakeSocket)
 
@@ -1091,6 +1100,55 @@ describe('InspectorPanel（右侧检视面板）', () => {
     expect(await screen.findByText('已连接')).toBeInTheDocument()
     expect(screen.getByText('· bash')).toBeInTheDocument()
     expect(screen.queryByRole('alert')).not.toBeInTheDocument()
+  })
+
+  it('terminal only labels backend-confirmed startup cwd, never a UI fallback, and manual reconnect does not replay input', async () => {
+    FakeSocket.instances.length = 0
+    xtermMock.instances.length = 0
+    vi.stubGlobal('WebSocket', FakeSocket)
+    const user = userEvent.setup()
+    const view = render(<TerminalDock command="python 'demo.py'" open onToggle={vi.fn()} workspace="/ui-only" />)
+    const first = FakeSocket.instances[0]
+    const context = screen.getByLabelText('终端执行信息')
+    expect(context).toHaveTextContent('后端全局终端 · 非会话执行根')
+    expect(context).toHaveTextContent('启动目录：尚未确认')
+    expect(context).toHaveTextContent('执行权限：后端未报告 · 隔离状态：后端未报告')
+    expect(screen.getByRole('tab')).not.toHaveTextContent('ui-only')
+    act(() => {
+      first.readyState = FakeSocket.OPEN
+      first.emit({ type: 'ready', shell: '/bin/sh' })
+    })
+    expect(screen.getByText('已连接')).toBeInTheDocument()
+    expect(context).toHaveTextContent('启动目录：尚未确认')
+    expect(screen.queryByRole('button', { name: '填入命令' })).toBeNull()
+    act(() => { first.emit({ type: 'ready', cwd: '/actual', shell: '/bin/sh' }) })
+    expect(context).toHaveTextContent('启动目录：/actual（不是 shell 当前目录）')
+    expect(screen.queryByRole('button', { name: '填入命令' })).toBeNull()
+    view.rerender(<TerminalDock command="python 'demo.py'" open onToggle={vi.fn()} workspace="/actual" />)
+    expect(FakeSocket.instances).toHaveLength(1) // a display prop is not permission to create another PTY
+    await user.click(screen.getByRole('button', { name: '填入命令' }))
+    expect(xtermMock.instances[0].paste).toHaveBeenCalledExactlyOnceWith("python 'demo.py'")
+    expect(first.sent.map(value => JSON.parse(value).type)).not.toContain('input')
+    const staleMessage = first.onmessage!
+    await user.click(screen.getByRole('button', { name: /重新连接终端/ }))
+    expect(first.readyState).toBe(FakeSocket.CLOSED)
+    expect(FakeSocket.instances).toHaveLength(2)
+    const second = FakeSocket.instances[1]
+    expect(context).toHaveTextContent('启动目录：尚未确认')
+    act(() => {
+      second.readyState = FakeSocket.OPEN
+      second.emit({ type: 'ready', cwd: '/new', shell: '/bin/sh' })
+      staleMessage({ data: JSON.stringify({ type: 'ready', cwd: '/stale', shell: '/bad' }) })
+    })
+    expect(context).toHaveTextContent('启动目录：/new')
+    expect(context).not.toHaveTextContent('/stale')
+    expect(xtermMock.instances[0].paste).toHaveBeenCalledTimes(1)
+    expect(second.sent.map(value => JSON.parse(value).type)).not.toContain('input')
+    act(() => { second.onclose?.() })
+    expect(screen.getByText('已断开')).toBeInTheDocument()
+    expect(FakeSocket.instances).toHaveLength(2)
+    view.unmount()
+    expect(second.onmessage).toBeNull()
   })
 
   it('收起时变成一条可点击的「检视」轨道', () => {
@@ -1380,6 +1438,57 @@ describe('TaskCenter（任务中心）', () => {
     expect(
       await screen.findByText('该会话当前没有在运行，未发送停止'),
     ).toBeInTheDocument()
+  })
+
+  it('停止当前轮次只报告已发送请求，不把命中句柄当作已停止', async () => {
+    const user = userEvent.setup()
+    apiMocks.cancel.mockResolvedValue({ scope: 'turn', cancelled: true, driver_stopped: false })
+    renderCenter()
+    const detail = within(screen.getByLabelText('任务详情'))
+    await user.click(await detail.findByRole('button', { name: '停止当前轮次' }))
+    expect(apiMocks.cancel).toHaveBeenCalledWith('s_run', 'turn')
+    expect(await screen.findByText('已向当前轮次发送停止请求')).toBeInTheDocument()
+  })
+
+  it('后端未开放后台停止时，不从运行或排队状态推断权限', async () => {
+    renderCenter()
+    const detail = within(screen.getByLabelText('任务详情'))
+    expect(await detail.findByRole('button', { name: '停止当前轮次' })).toBeInTheDocument()
+    expect(detail.queryByRole('button', { name: '停止后台驱动' })).not.toBeInTheDocument()
+    expect(apiMocks.cancel).not.toHaveBeenCalled()
+  })
+
+  it('停止当前轮次未命中时不报告成功', async () => {
+    const user = userEvent.setup()
+    apiMocks.cancel.mockResolvedValue({ scope: 'turn', cancelled: false })
+    renderCenter()
+    const detail = within(screen.getByLabelText('任务详情'))
+    await user.click(await detail.findByRole('button', { name: '停止当前轮次' }))
+    expect(await screen.findByText('当前没有可停止的轮次')).toBeInTheDocument()
+  })
+
+  // 仅检验明确开放该动作的兼容响应；当前聚合端点关闭此入口，上例保护真值。
+  it.each([
+    [{ cancelled: true, driver_stopped: true }, '已向后台轮次发送停止请求，暂停状态待确认'],
+    [{ cancelled: false, driver_stopped: true, goal_paused: true }, '已暂停目标'],
+    [{ cancelled: true, driver_stopped: true, task_paused: true }, '已暂停绑定任务'],
+    [{ cancelled: false, driver_stopped: false }, '未确认后台任务已暂停，请核对最新状态'],
+    [{ cancelled: false, driver_inflight: undefined }, '未确认后台任务已暂停，请核对最新状态'],
+    [{ cancelled: false, driver_inflight: false, driver_stopped: false, task_paused: true }, '已暂停绑定任务'],
+    [{ cancelled: false, driver_inflight: false, goal_paused: true }, '已暂停目标'],
+    [{ cancelled: true, scope: 'turn' }, '停止回执与请求不一致，请核对最新状态'],
+  ] as const)('仅按带范围的后台停止回执反馈：%s', async (receipt, message) => {
+    const user = userEvent.setup()
+    const row = { ...TASK_RECORDS.s_run, actions: { ...TASK_RECORDS.s_run.actions, cancel_driver: true } }
+    apiMocks.tasks.mockResolvedValue({ items: [row], total: 1, scanned: 1, truncated: false, errors: 0, next_cursor: null })
+    apiMocks.task.mockResolvedValue(row)
+    apiMocks.cancel.mockResolvedValue({ scope: 'driver', driver_inflight: true, ...receipt })
+    renderCenter()
+    const detail = within(screen.getByLabelText('任务详情'))
+    await user.click(await detail.findByRole('button', { name: '停止后台驱动' }))
+    expect(apiMocks.cancel).toHaveBeenCalledWith('s_run', 'driver')
+    expect(await screen.findByText(message)).toBeInTheDocument()
+    expect(screen.queryByText('已停止后台驱动并暂停目标')).not.toBeInTheDocument()
   })
 
   it('打开会话把 session id 交回外层；筛选 chip 按状态过滤', async () => {
@@ -1711,5 +1820,145 @@ describe('新外壳：主导航 / 首页落地页 / 领域整页', () => {
     expect(onTab).toHaveBeenCalledWith('model')
     await user.click(screen.getByRole('tab', { name: '诊断' }))
     expect(onTab).toHaveBeenCalledWith('diag')
+  })
+})
+// FE-DRAFT-002: authored only; these new regression cases are NOT_RUN (budget exhausted).
+describe('Composer: server receipt before clearing submitted content', () => {
+  const base = {
+    streaming: false, disabled: false, permission: 'ask' as const, fishMood: 'idle' as const,
+    avatarId: 'amo' as const, avatarEnabled: false, sessionId: 's1', models: null,
+    onPermissionChange: () => undefined, onSteer: () => undefined, onStop: () => undefined,
+  }
+
+  function uploadResult(name: string, id: string) {
+    return { session_id: 's1', attachment_id: id, name, mime: 'text/plain', category: 'text', text_path: null, workspace_path: null }
+  }
+
+  it('rejects filenames that end like an extension without a dot', async () => {
+    apiMocks.uploadAttachment.mockClear()
+    const { container } = render(<Composer {...base} onSend={vi.fn()} />)
+    const input = container.querySelector<HTMLInputElement>('input[type="file"]')!
+    fireEvent.change(input, { target: { files: [new File(['fixture'], 'unrelatedtxt')] } })
+    expect(await screen.findByText(/不支持的格式：unrelatedtxt/)).toBeInTheDocument()
+    expect(apiMocks.uploadAttachment).not.toHaveBeenCalled()
+  })
+
+  it('removing one file while reading suppresses only its pending upload', async () => {
+    const original = FileReader.prototype.readAsDataURL
+    let finish!: () => void
+    const read = vi.spyOn(FileReader.prototype, 'readAsDataURL').mockImplementationOnce(function (this: FileReader, file) {
+      finish = () => original.call(this, file)
+    })
+    try {
+      apiMocks.uploadAttachment.mockClear().mockResolvedValue(uploadResult('keep.txt', 'att-keep'))
+      const { container } = render(<Composer {...base} onSend={vi.fn()} />)
+      const input = container.querySelector<HTMLInputElement>('input[type="file"]')!
+      fireEvent.change(input, { target: { files: [new File(['a'], 'drop.txt'), new File(['b'], 'keep.txt')] } })
+      fireEvent.click(await screen.findByRole('button', { name: '移除 drop.txt' }))
+      const reader = read.mock.contexts[0] as FileReader
+      const ended = new Promise(resolve => reader.addEventListener('loadend', resolve, { once: true }))
+      await act(async () => { finish(); await ended })
+      await waitFor(() => expect(apiMocks.uploadAttachment).toHaveBeenCalledTimes(1))
+      expect(apiMocks.uploadAttachment).toHaveBeenCalledWith('s1', expect.objectContaining({ name: 'keep.txt' }))
+    } finally {
+      read.mockRestore()
+    }
+  })
+
+  it('does not send a mismatched upload or silently drop it from a message', async () => {
+    const onSend = vi.fn()
+    apiMocks.uploadAttachment.mockResolvedValueOnce({ ...uploadResult('old.txt', 'att-old'), session_id: 's2' })
+    const user = userEvent.setup()
+    const { container } = render(<Composer {...base} onSend={onSend} />)
+    await user.upload(container.querySelector<HTMLInputElement>('input[type="file"]')!, new File(['fixture'], 'old.txt', { type: 'text/plain' }))
+    expect(await screen.findByRole('alert')).toHaveTextContent('附件所属会话不一致')
+    const input = screen.getByLabelText('输入消息')
+    fireEvent.change(input, { target: { value: '不要丢失文字' } })
+    fireEvent.keyDown(input, { key: 'Enter' })
+    expect(onSend).not.toHaveBeenCalled()
+    expect(input).toHaveValue('不要丢失文字')
+    await user.click(screen.getByRole('button', { name: '移除 old.txt' }))
+    fireEvent.keyDown(input, { key: 'Enter' })
+    expect(onSend).toHaveBeenCalledWith('不要丢失文字', [])
+  })
+
+  it('retains text and uploaded attachments after an unconfirmed send, without auto-retry', async () => {
+    let settle!: (accepted: boolean) => void
+    const onSend = vi.fn(() => new Promise<boolean>(resolve => { settle = resolve }))
+    apiMocks.uploadAttachment.mockResolvedValue(uploadResult('note.txt', 'att-note'))
+    const user = userEvent.setup()
+    const { container } = render(<Composer {...base} onSend={onSend} />)
+    await user.upload(container.querySelector<HTMLInputElement>('input[type="file"]')!, new File(['abc'], 'note.txt', { type: 'text/plain' }))
+    await screen.findByText('note.txt')
+    await waitFor(() => expect(screen.queryByText('上传中…')).toBeNull())
+    const input = screen.getByLabelText('输入消息')
+    fireEvent.change(input, { target: { value: '保留原稿' } })
+    fireEvent.keyDown(input, { key: 'Enter' })
+    expect(onSend).toHaveBeenCalledWith('保留原稿', [expect.objectContaining({ attachment_id: 'att-note' })])
+    expect(input).toHaveValue('保留原稿')
+    expect(screen.getByRole('button', { name: /^发送$/ })).toBeDisabled()
+    fireEvent.keyDown(input, { key: 'Enter' })
+    expect(onSend).toHaveBeenCalledTimes(1)
+    await act(async () => { settle(false) })
+    expect(input).toHaveValue('保留原稿')
+    expect(screen.getByText('note.txt')).toBeInTheDocument()
+    expect(await screen.findByText(/草稿与附件已保留.*勿重复发送/)).toBeInTheDocument()
+    expect(onSend).toHaveBeenCalledTimes(1)
+    expect(apiMocks.uploadAttachment).toHaveBeenCalledTimes(1)
+  })
+
+  it('clears only accepted attachments and keeps text/uploads added while waiting', async () => {
+    let settle!: (accepted: boolean) => void
+    const onSend = vi.fn(() => new Promise<boolean>(resolve => { settle = resolve }))
+    apiMocks.uploadAttachment
+      .mockResolvedValueOnce(uploadResult('first.txt', 'att-first'))
+      .mockResolvedValueOnce(uploadResult('later.txt', 'att-later'))
+    const user = userEvent.setup()
+    const { container } = render(<Composer {...base} onSend={onSend} />)
+    const picker = container.querySelector<HTMLInputElement>('input[type="file"]')!
+    await user.upload(picker, new File(['first'], 'first.txt', { type: 'text/plain' }))
+    await screen.findByText('first.txt')
+    await waitFor(() => expect(screen.queryByText('上传中…')).toBeNull())
+    const input = screen.getByLabelText('输入消息')
+    fireEvent.change(input, { target: { value: '已提交的原稿' } })
+    fireEvent.keyDown(input, { key: 'Enter' })
+    fireEvent.change(input, { target: { value: '等待时的新输入' } })
+    await user.upload(picker, new File(['later'], 'later.txt', { type: 'text/plain' }))
+    await screen.findByText('later.txt')
+    await waitFor(() => expect(screen.queryByText('上传中…')).toBeNull())
+    await act(async () => { settle(true) })
+    expect(input).toHaveValue('等待时的新输入')
+    expect(screen.queryByText('first.txt')).toBeNull()
+    expect(screen.getByText('later.txt')).toBeInTheDocument()
+    expect(onSend).toHaveBeenCalledTimes(1)
+  })
+
+  it('retains a draft if a send handler throws synchronously', async () => {
+    const onSend = vi.fn(() => { throw new Error('网络未确认') })
+    render(<Composer {...base} onSend={onSend} />)
+    const input = screen.getByLabelText('输入消息')
+    fireEvent.change(input, { target: { value: '不能清空' } })
+    fireEvent.keyDown(input, { key: 'Enter' })
+    expect(await screen.findByText(/发送未确认：网络未确认/)).toBeInTheDocument()
+    expect(input).toHaveValue('不能清空')
+    expect(onSend).toHaveBeenCalledTimes(1)
+  })
+
+  it.each([false, true])('home remount follows the same pending draft and protects newer edits, edited=%s', async edited => {
+    const drafts = new TextDrafts().set(null, '首页原稿')
+    let settle!: (accepted: boolean) => void
+    const onSend = vi.fn(() => new Promise<boolean>(resolve => { settle = resolve }))
+    const view = render(<Composer {...base} key="home" sessionId={null} drafts={drafts} onSend={onSend} />)
+    fireEvent.keyDown(screen.getByLabelText('输入消息'), { key: 'Enter' })
+    act(() => { drafts.move(null, 'created') })
+    view.rerender(<Composer {...base} key="created" sessionId="created" drafts={drafts} onSend={onSend} />)
+    const input = screen.getByLabelText('输入消息')
+    expect(input).toHaveValue('首页原稿')
+    expect(screen.getByRole('button', { name: /^发送$/ })).toBeDisabled()
+    if (edited) fireEvent.change(input, { target: { value: '新会话的新草稿' } })
+    await act(async () => { settle(true) })
+    expect(input).toHaveValue(edited ? '新会话的新草稿' : '')
+    expect(drafts.has(null)).toBe(false)
+    expect(onSend).toHaveBeenCalledTimes(1)
   })
 })

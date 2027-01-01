@@ -112,7 +112,7 @@ function detail(extra: Partial<SessionDetail> = {}): SessionDetail {
       approvals_asked: 0,
       approvals_denied: 0,
       retries: 0,
-      usage: { input_tokens: 0, output_tokens: 0 },
+      usage: { input_tokens: 0, output_tokens: 0, cache_read_tokens: 0, cache_write_tokens: 0 },
     },
     todos: [],
     goal: null,

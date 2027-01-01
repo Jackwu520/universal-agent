@@ -86,9 +86,64 @@
 
 .tasks__head {
   display: flex;
+  flex-wrap: wrap;
   align-items: flex-start;
   justify-content: space-between;
-  gap: 16px;
+  gap: 10px;
+}
+
+.tasks__headtools {
+  display: flex;
+  gap: 6px;
+  margin-left: auto;
+  flex-wrap: wrap;
+}
+
+.taskcreate__form {
+  min-height: 0;
+  display: flex;
+  flex-direction: column;
+}
+
+.taskcreate .dialog__body { grid-template-columns: minmax(0, 1fr); }
+.taskcreate .dialog__foot { flex-wrap: wrap; }
+.taskcreate__close { margin-right: auto; }
+.taskcreate .field, .taskcreate .field__input { min-width: 0; }
+.taskcreate__grid { display: grid; grid-template-columns: repeat(2, minmax(0, 1fr)); gap: 12px; }
+.taskcreate__binding, .taskcreate__summary {
+  color: var(--ink-2);
+  font-size: 13px;
+  line-height: 1.55;
+  overflow-wrap: anywhere;
+}
+
+.taskcreate__binding { display: flex; align-items: center; gap: 8px; justify-content: space-between; }
+.taskcreate__binding button { flex: none; }
+.taskcreate__summary {
+  display: grid;
+  grid-template-columns: minmax(0, 1fr);
+  gap: 5px;
+  padding: 12px 14px;
+  border: 1px solid var(--rule);
+  border-radius: 10px;
+  background: color-mix(in srgb, var(--seal) 6%, var(--surface));
+}
+.taskcreate__summary strong { color: var(--ink); }
+.taskcreate__summary .btn { justify-self: start; }
+.taskcreate .goalform__row .goalform__kind { flex: 0 0 132px; }
+
+@media (max-width: 620px) {
+  .tasks__headtools { margin-left: 0; }
+  .backdrop:has(> .taskcreate) { padding: 0; }
+  .taskcreate.dialog { width: 100%; height: 100dvh; max-height: 100dvh; border-radius: 0; }
+  .taskcreate .dialog__head { padding: calc(14px + env(safe-area-inset-top)) 16px 10px; }
+  .taskcreate .dialog__body { padding: 14px 16px; align-content: start; }
+  .taskcreate .dialog__foot { padding: 10px 16px calc(12px + env(safe-area-inset-bottom)); }
+  .taskcreate .field__input { font-size: 16px; }
+  .taskcreate__grid { grid-template-columns: minmax(0, 1fr); }
+  .taskcreate .goalform__row { display: grid; grid-template-columns: minmax(0, 1fr) auto; }
+  .taskcreate .goalform__row .field__input { grid-column: 1; width: 100%; }
+  .taskcreate .goalform__row .icon-btn { grid-column: 2; grid-row: 1; }
 }
 
 .tasks__title {
@@ -132,6 +187,34 @@
   color: var(--moss-ink);
   font-weight: 600;
 }
+
+.tasks__status {
+  min-height: 32px;
+  max-width: 100%;
+  border: 1px solid var(--rule);
+  border-radius: 8px;
+  padding: 4px 10px;
+  background: var(--surface);
+  color: var(--moss-ink);
+  font: inherit;
+  font-size: 13.5px;
+}
+
+.tasks__more { width: 100%; margin-block: 8px; flex-shrink: 0; }
+.taskhistory ol { max-height: 18rem; padding: 0; margin: 0; overflow: auto; }
+.taskhistory li {
+  display: flex;
+  gap: 4px 12px;
+  flex-wrap: wrap;
+  align-items: baseline;
+  border-bottom: 1px solid var(--rule);
+  padding-block: 8px;
+  font-size: 13px;
+  overflow-wrap: anywhere;
+  color: var(--ink-2);
+}
+.taskhistory li span:first-child { color: var(--moss-ink); font-weight: 600; }
+.taskhistory time { margin-inline-start: auto; font-variant-numeric: tabular-nums; }
 
 .tasks__chipnum {
   font-family: var(--mono);
@@ -909,6 +992,18 @@
   background: rgba(255, 255, 255, 0.08);
 }
 
+.term__context {
+  flex: none;
+  display: flex;
+  flex-wrap: wrap;
+  gap: 2px 16px;
+  padding: 5px 12px;
+  border-bottom: 1px solid #393b40;
+  color: #a1a3a8;
+  font-size: 11px;
+  overflow-wrap: anywhere;
+}
+
 .term__error {
   flex: none;
   padding: 6px 12px;
@@ -1573,9 +1668,26 @@
 .noticecenter__meta {
   display: flex;
   align-items: center;
+  flex-wrap: wrap;
   gap: 6px;
   margin-bottom: 3px;
 }
+
+.noticecenter__meta button { margin-left: auto; }
+.noticecenter__title { font-size: 13px; overflow-wrap: anywhere; }
+.noticecenter__target {
+  display: grid;
+  gap: 4px;
+  width: 100%;
+  border: 0;
+  padding: 2px 0;
+  background: none;
+  text-align: left;
+  color: inherit;
+  cursor: pointer;
+}
+.noticecenter__go { color: var(--accent); font-size: 12px; }
+.noticecenter__target:hover .noticecenter__go { text-decoration: underline; }
 
 .noticecenter__time {
   font-family: var(--mono);

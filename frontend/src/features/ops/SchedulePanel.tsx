@@ -1,6 +1,6 @@
 import { useEffect, useRef, useState } from 'react'
 
-import { api, errorText, isEndpointUnavailable, isFeatureUnavailable } from '../../core/api/client'
+import { api, ApiError, errorText, isEndpointUnavailable, isFeatureUnavailable } from '../../core/api/client'
 import type {
   EventRuleView,
   HeartbeatStatusView,
@@ -22,6 +22,8 @@ interface ScheduleData {
   reminders: ReminderView[]
   remFeatureError: string | null
   schedules: ScheduleView[]
+  scheduleTotal: number
+  moreSchedules: boolean
   triggers: TriggerView[]
   rules: EventRuleView[]
   ruleTriggers: TriggerView[]
@@ -30,6 +32,14 @@ interface ScheduleData {
   proStatus: ProactiveStatusView | null
   decisions: ProactiveDecisionView[]
   unavailable: Record<string, string>
+}
+
+function isDenied(err: unknown) {
+  return err instanceof ApiError && (err.status === 401 || err.status === 403)
+}
+
+function checkAccess(err: unknown) {
+  if (isDenied(err)) throw err
 }
 
 function Unavailable({ feature, what }: { feature: string; what: string }) {
@@ -49,11 +59,13 @@ function LifecycleActions({
   status,
   busy,
   cancelDone = false,
+  canResume = true,
   onAction,
 }: {
   status?: string
   busy: boolean
   cancelDone?: boolean
+  canResume?: boolean
   onAction: (action: 'pause' | 'resume' | 'cancel') => void
 }) {
   return (
@@ -61,7 +73,7 @@ function LifecycleActions({
       <OpsActionButton onClick={() => onAction('pause')} disabled={busy || status !== 'active'}>
         暂停
       </OpsActionButton>
-      <OpsActionButton onClick={() => onAction('resume')} disabled={busy || status !== 'paused'}>
+      <OpsActionButton onClick={() => onAction('resume')} disabled={busy || !canResume || status !== 'paused'}>
         恢复
       </OpsActionButton>
       <OpsActionButton
@@ -140,7 +152,7 @@ function strField(value: unknown): string {
 /** 调度自带的人类可读名（后端有 name / title / label 时才用）。 */
 function scheduleName(item: ScheduleView): string {
   const raw = item as Record<string, unknown>
-  return strField(raw.name) || strField(raw.title) || strField(raw.label)
+  return strField(raw.name) || strField(item.payload?.name) || strField(raw.title) || strField(raw.label)
 }
 
 /** 调度意图：后端真实字段，取不到返回空串（不编造）。 */
@@ -156,7 +168,20 @@ function scheduleIntentText(item: ScheduleView): string {
   )
 }
 
+async function changeSchedule(id: string, action: 'pause' | 'resume' | 'cancel') {
+  const receipt = await api.scheduleAction(id, action)
+  const plan = receipt?.schedule as ScheduleView | undefined
+  const confirmed = action === 'cancel'
+    ? receipt?.cancelled === true && receipt.schedule_id === id
+    : plan?.id === id && plan.status === (action === 'pause' ? 'paused' : 'active')
+  if (!confirmed) throw new Error('调度编号或状态与回执不符')
+}
+
 /** 侧栏和计划详情共用操作及状态约束。 */
+function needsBinding(item: ScheduleView) {
+  return (!item.kind || item.kind === 'schedule') && item.execution_bound !== true
+}
+
 export function ScheduleActions({ item, busy, act }: {
   item: ScheduleView
   busy: boolean
@@ -167,9 +192,10 @@ export function ScheduleActions({ item, busy, act }: {
       status={item.status}
       busy={busy}
       cancelDone={item.status === 'completed'}
+      canResume={!needsBinding(item)}
       onAction={(action) =>
         void act(
-          () => api.scheduleAction(item.id, action),
+          () => changeSchedule(item.id, action),
           action === 'pause'
             ? '调度已暂停'
             : action === 'resume'
@@ -194,7 +220,20 @@ function scheduleIntent(item: ScheduleView): string {
   const name = scheduleName(item)
   const intent = scheduleIntentText(item)
   if (name && intent) return clip(intent, 64)
-  return '触发一次会话 / 任务'
+  if (item.kind === 'schedule') return item.payload?.new_session ? '新建会话执行一轮' : '在指定会话执行一轮'
+  return '按计划触发'
+}
+
+function scheduleTime(iso: string, zone?: string) {
+  const value = new Date(iso)
+  if (!Number.isFinite(value.getTime())) return '时间无效'
+  try {
+    if (zone) return new Intl.DateTimeFormat('zh-CN', {
+      timeZone: zone, year: 'numeric', month: '2-digit', day: '2-digit',
+      hour: '2-digit', minute: '2-digit', second: '2-digit', hourCycle: 'h23',
+    }).format(value)
+  } catch { /* 本设备无法解析计划时区，显式回退到 UTC。 */ }
+  return `${value.toISOString().slice(0, 19).replace('T', ' ')} UTC`
 }
 
 export function ScheduleWhen({ item }: { item: ScheduleView }) {
@@ -203,8 +242,73 @@ export function ScheduleWhen({ item }: { item: ScheduleView }) {
   const expr = ['rrule', 'cron', 'expression', 'every']
     .map((key) => timing[key])
     .find((value) => typeof value === 'string') as string | undefined
-  const next = item.next_fire_at ? `下次 ${formatTime(item.next_fire_at)}` : '下次时间未给出'
-  return expr ? `${next} · ${clip(expr, 42)}` : next
+  const zone = item.timezone || '时区未提供'
+  const next = needsBinding(item) && (item.status === 'active' || item.status === 'paused')
+    ? (item.execution_bound === false ? '执行目录未绑定，无法运行，请在原会话重建计划'
+      : item.status === 'paused' ? '旧服务未提供目录绑定，已暂停，请检查服务版本后再恢复'
+      : '旧服务未提供目录绑定，无法核实执行权限，请暂停并检查服务版本')
+    : item.status === 'active'
+    ? (item.next_fire_at ? `下次 ${scheduleTime(item.next_fire_at, item.timezone)}` : '下次时间未给出')
+    : item.status === 'paused' ? '已暂停，恢复后按错过策略处理'
+    : item.status === 'completed' || item.status === 'cancelled' ? '无下次执行' : '下次执行待确认'
+  return `${zone} · ${next}${expr ? ` · ${clip(expr, 42)}` : ''}`
+}
+
+function missedPolicy(item: ScheduleView) {
+  switch (item.missed_policy) {
+    case 'coalesce': return '合并为最近一次'
+    case 'skip': return item.missed_grace_seconds == null ? '超出宽限期跳过' : `延迟超过 ${item.missed_grace_seconds} 秒则跳过`
+    case 'catch_up': return item.catch_up_limit == null ? '限量补跑' : `按顺序补跑最近 ${item.catch_up_limit} 次`
+    default: return '策略未提供'
+  }
+}
+
+const resultLabels: Record<string, string> = {
+  prompt_queued: '仅已排队，执行结果未知', turn_completed: '会话轮次已完成',
+  turn_interrupted: '会话轮次中断', turn_blocked: '轮次受阻', turn_error: '轮次出错',
+  turn_max_tokens: '达到输出上限', turn_no_turn: '未启动轮次', turn_forked: '轮次已分支，结果待核实',
+  busy: '目标会话忙，未投递', readonly: '目标只读', not_found: '目标不存在',
+  unavailable: '执行端不可用', workspace_mismatch: '无法确认会话授权或项目目录，未投递',
+  turn_tools_failed: '有工具未成功，请核实是否已产生部分变更',
+  no_scheduled_host: '没有可用的受控执行端，未投递', unbound_workspace: '计划未绑定执行目录，未投递',
+  unbound_session: '会话未授权', invalid_source: '来源会话不可用', missing_prompt: '缺少执行内容',
+  max_runs_reached: '已达触发上限', delivery_unconfirmed: '投递结果待核实',
+  superseded_by_retention: '积压超限，已跳过', stale_trigger: '计划已变更，本次取消',
+}
+
+function triggerResult(trigger: TriggerView) {
+  if (trigger.delivery === 'legacy_unknown') return '旧记录待核实，不自动重投'
+  if (trigger.delivery === 'unconfirmed') return '已认领，结果待核实，不自动重投'
+  if (trigger.delivery === 'waiting_approval') return trigger.status === 'pending'
+    ? `等待本次审批，请在审批中心核对触发编号 ${trigger.id}` : '回执不一致，待核实'
+  if (trigger.delivery === 'in_flight') return '处理中，尚无回执'
+  if (trigger.delivery === 'waiting') return '等待投递'
+  if (trigger.detail === 'turn_completed' && trigger.status !== 'processed') return '回执不一致，待核实'
+  if (trigger.detail && Object.hasOwn(resultLabels, trigger.detail)) return resultLabels[trigger.detail]
+  switch (trigger.status) {
+    case 'processed': return '已处理，未提供执行结果'
+    case 'pending': return '尚无执行回执'
+    case 'skipped': return '已跳过'
+    case 'failed': return '处理失败'
+    case 'cancelled': return '本次已取消'
+    default: return '结果未知'
+  }
+}
+
+export function ScheduleResult({ item }: { item: ScheduleView }) {
+  const trigger = item.last_trigger
+  const skipped = item.last_skipped_at && `最近一次到期已按策略跳过（${scheduleTime(item.last_skipped_at, item.timezone)}）`
+  if (!trigger) {
+    if (item.history_unavailable) return [skipped, '上次回执不可用（旧版、已裁剪或无权查看）'].filter(Boolean).join(' · ')
+    return skipped || (item.last_trigger === null ? '尚未触发' : '后端未提供单项结果')
+  }
+  const count = trigger.missed_count ?? 0
+  const when = trigger.processed_at || trigger.scheduled_for
+  return [skipped, triggerResult(trigger),
+    when && `${trigger.processed_at ? '结算' : '计划'} ${scheduleTime(when, item.timezone)}`,
+    count > 1 && `合并${trigger.missed_count_lower_bound ? '至少 ' : ' '}${count} 次`,
+    trigger.schedule_version && trigger.schedule_version !== item.version && `来自 v${trigger.schedule_version}`,
+  ].filter(Boolean).join(' · ')
 }
 
 /** 主动决策状态 → 白话（调度状态表里的 pending 是「待生效」，决策里是「待你决定」）。 */
@@ -265,7 +369,7 @@ function recentEvents(
       key: `t-${item.id}`,
       at,
       kind: '调度',
-      text: `${item.trigger_reason || '触发'}${item.status ? ` · ${statusText(item.status)}` : ''}`,
+      text: `${item.trigger_reason || '触发'} · ${triggerResult(item)}`,
     })
   }
   for (const item of ruleTriggers) {
@@ -343,7 +447,7 @@ function nextTriggerAt(
 export function SchedulePanel() {
   const [notice, setNotice] = useState<string | null>(null)
   const [busy, setBusy] = useState(false)
-  const [dismissed, setDismissed] = useState(false)
+  const [dismissed, setDismissed] = useState<unknown>(null)
   const [localError, setLocalError] = useState<string | null>(null)
   const [showCreate, setShowCreate] = useState(false)
 
@@ -353,13 +457,17 @@ export function SchedulePanel() {
   const [remKind, setRemKind] = useState<'once' | 'recurring'>('once')
   const [remInterval, setRemInterval] = useState('')
   const loadedDone = useRef(false)
+  const writing = useRef(false)
+  const [schedulePages, setSchedulePages] = useState(1)
 
-  const { data, error, reload, run } = useLoader<ScheduleData>(async () => {
+  const { data, error, loading, reload, refreshIfIdle, invalidate } = useLoader<ScheduleData>(async () => {
     const result: ScheduleData = {
       info: null,
       reminders: [],
       remFeatureError: null,
       schedules: [],
+      scheduleTotal: 0,
+      moreSchedules: false,
       triggers: [],
       rules: [],
       ruleTriggers: [],
@@ -369,31 +477,49 @@ export function SchedulePanel() {
       decisions: [],
       unavailable: {},
     }
-    let loadError: unknown = null
-    // 提醒属于产品接口层（旧后端也有）；先加载它，单个失败不影响其它区块。
-    try {
-      const res = await api.reminders(includeDone)
-      result.reminders = res.items
-    } catch (err) {
-      // 旧后端没有提醒接口（404 或 SPA 回退页）：如实显示不可用，不渲染成「没有提醒」。
-      if (isFeatureUnavailable(err) || isEndpointUnavailable(err)) result.remFeatureError = 'reminders'
-      else loadError = err
+    // 各区块单独降级；任一读取失权时立即让整个快照失效，不等待其它慢请求。
+    const loadReminders = async () => {
+      try {
+        const res = await api.reminders(includeDone)
+        result.reminders = res.items
+      } catch (err) {
+        checkAccess(err)
+        if (isFeatureUnavailable(err) || isEndpointUnavailable(err)) result.remFeatureError = 'reminders'
+        else result.remFeatureError = errorText(err)
+      }
     }
 
     const loadUa2 = async (runtime: RuntimeInfo) => {
       const features = runtime.features
       const missing: Record<string, string> = {}
       if (features.scheduler) {
-        try {
-          const [schedRes, trigRes] = await Promise.all([
-            api.schedules({ limit: 50, includeCancelled: true }),
-            api.triggers({ limit: 30 }),
-          ])
-          result.schedules = schedRes.items
-          result.triggers = trigRes.items
-        } catch (err) {
-          missing.scheduler = errorText(err)
+        const plans = async () => {
+          const entries = new Map<string, ScheduleView>()
+          let cursor: string | undefined
+          for (let page = 0; page < schedulePages; page++) {
+            const res = await api.schedules({ limit: 50, includeCancelled: true, cursor })
+            if (!Array.isArray(res.items)) throw new Error('调度列表格式不完整')
+            for (const row of res.items) entries.set(row.id, row)
+            result.scheduleTotal = res.total ?? entries.size
+            cursor = res.next_cursor || undefined
+            if (!cursor) break
+          }
+          result.moreSchedules = Boolean(cursor)
+          return Array.from(entries.values())
         }
+        await Promise.all([
+          plans().then(items => { result.schedules = items }).catch(err => {
+            checkAccess(err)
+            missing.scheduler = errorText(err)
+          }),
+          api.triggers({ limit: 30 }).then(page => {
+            if (!Array.isArray(page.items)) throw new Error('历史格式不完整')
+            result.triggers = page.items
+          }).catch(err => {
+            checkAccess(err)
+            missing.triggers = errorText(err)
+          }),
+        ])
       } else {
         missing.scheduler = 'scheduler'
       }
@@ -406,6 +532,7 @@ export function SchedulePanel() {
           result.rules = rulesRes.items
           result.ruleTriggers = trigRes.items
         } catch (err) {
+          checkAccess(err)
           missing.event_rules = errorText(err)
         }
       } else {
@@ -417,6 +544,7 @@ export function SchedulePanel() {
           result.hbStatus = status
           result.hbTasks = tasks
         } catch (err) {
+          checkAccess(err)
           missing.heartbeat = errorText(err)
         }
       } else {
@@ -431,6 +559,7 @@ export function SchedulePanel() {
           result.proStatus = status
           result.decisions = page.items
         } catch (err) {
+          checkAccess(err)
           missing.proactive = errorText(err)
         }
       } else {
@@ -439,18 +568,19 @@ export function SchedulePanel() {
       result.unavailable = missing
     }
 
-    try {
-      const runtime = await api.runtimeInfo()
-      result.info = runtime
-      await loadUa2(runtime)
-    } catch (err) {
-      // 旧后端没有 /runtime/info：按「能力未装配」如实降级，各区块显示不可用说明。
-      result.info = null
-      loadError = err
+    const loadFeatures = async () => {
+      try {
+        result.info = await api.runtimeInfo()
+        await loadUa2(result.info)
+      } catch (err) {
+        checkAccess(err)
+        result.info = null
+        if (!isEndpointUnavailable(err)) result.unavailable.runtime = errorText(err)
+      }
     }
-    if (loadError !== null) throw loadError
+    await Promise.all([loadReminders(), loadFeatures()])
     return result
-  })
+  }, { clearOnError: true })
 
   const info = data?.info ?? null
   const reminders = data?.reminders ?? []
@@ -465,29 +595,44 @@ export function SchedulePanel() {
   const decisions = data?.decisions ?? []
   const unavailable = data?.unavailable ?? {}
 
-  // useLoader 挂载时已取过一次，这里只在 includeDone 变化时重载。
+  // useLoader 挂载时已取过一次，筛选和页数改变时从第一页重查，避免沿用旧授权快照。
   useEffect(() => {
     if (!loadedDone.current) {
       loadedDone.current = true
       return
     }
     void reload()
-  }, [includeDone, reload])
+  }, [includeDone, schedulePages, reload])
 
-  useEffect(() => setDismissed(false), [error])
+  useEffect(() => {
+    const refresh = () => { if (!document.hidden && !writing.current) refreshIfIdle() }
+    window.addEventListener('focus', refresh)
+    document.addEventListener('visibilitychange', refresh)
+    const timer = window.setInterval(refresh, 30000)
+    return () => {
+      window.removeEventListener('focus', refresh)
+      document.removeEventListener('visibilitychange', refresh)
+      window.clearInterval(timer)
+    }
+  }, [refreshIfIdle])
 
   const act = async (fn: () => Promise<unknown>, okText: string) => {
+    if (writing.current) return
+    writing.current = true
     setBusy(true)
     setNotice(null)
     setLocalError(null)
-    let ok = false
-    await run(async () => {
+    try {
       await fn()
       setNotice(okText)
-      ok = true
-    })
-    if (ok) await reload()
-    setBusy(false)
+    } catch (err) {
+      if (isDenied(err) || (err instanceof ApiError && err.status === 404)) invalidate()
+      setLocalError(`操作未确认，已请求最新状态，请核实后再操作。${errorText(err)}`)
+    } finally {
+      await reload()
+      writing.current = false
+      setBusy(false)
+    }
   }
 
   const createReminder = async () => {
@@ -526,17 +671,17 @@ export function SchedulePanel() {
   const pendingDecisions = decisions.filter(isPendingDecision)
   const settledDecisions = decisions.filter((item) => !isPendingDecision(item))
   const timeline = recentEvents(triggers, ruleTriggers, decisions)
-  const shownError = localError ?? (!dismissed && error ? errorText(error) : null)
+  const shownError = error && error !== dismissed ? errorText(error) : localError
 
   return (
     <div className="ops__pane">
-      <OpsError error={shownError} onDismiss={() => setDismissed(true)} />
+      <OpsError error={shownError} onDismiss={() => { setLocalError(null); setDismissed(error) }} />
       <OpsNotice notice={notice} onDismiss={() => setNotice(null)} />
 
       <div className="auto__stats" aria-label="自动化概览">
         <div className="astat">
           <b className={activeCount ? 'is-run' : ''}>{activeCount}</b>
-          <span>运行中</span>
+          <span>已启用{data?.moreSchedules ? '（已加载）' : ''}</span>
         </div>
         <div className="astat">
           <b>{pausedCount}</b>
@@ -544,7 +689,7 @@ export function SchedulePanel() {
         </div>
         <div className="astat">
           <b>{nextAt ? formatClock(nextAt, { withSeconds: false, monthDay: true, empty: '—' }) : '—'}</b>
-          <span>下一次触发</span>
+          <span>下次触发（本机时间）</span>
         </div>
         <div className="astat">
           <b className={pendingDecisions.length ? 'is-warn' : ''}>{pendingDecisions.length}</b>
@@ -558,7 +703,7 @@ export function SchedulePanel() {
             <h3 className="ops__h3">
               <Icon name="sliders" size={14} /> 我的自动化
             </h3>
-            <span className="ops__hint">一条规则一张卡：什么时候 / 发生什么 → 就做什么。</span>
+            <OpsActionButton onClick={refreshIfIdle} disabled={busy || loading}>刷新自动化</OpsActionButton>
             <span className="ops__spacer" />
             {!remFeatureError && (
               <button
@@ -633,13 +778,16 @@ export function SchedulePanel() {
                   <input
                     type="checkbox"
                     checked={includeDone}
+                    disabled={busy || loading}
                     onChange={(event) => setIncludeDone(event.target.checked)}
                   />
                   显示已完成
                 </label>
               )}
             </div>
-            {remFeatureError ? (
+            {remFeatureError && remFeatureError !== 'reminders' ? (
+              <OpsEmpty>提醒查询失败：{remFeatureError}</OpsEmpty>
+            ) : remFeatureError ? (
               <Unavailable feature={remFeatureError} what="提醒服务" />
             ) : reminders.length === 0 ? (
               <OpsEmpty>没有提醒。点「新建提醒」创建一条。</OpsEmpty>
@@ -696,17 +844,19 @@ export function SchedulePanel() {
           <section className="auto__group" aria-label="调度">
             <div className="auto__grouphead">
               <span className="auto__gname">调度</span>
-              <span className="auto__gnum">{schedules.length}</span>
+              <span className="auto__gnum">{schedules.length}{data?.moreSchedules && ` / ${data.scheduleTotal}`}</span>
               {features && (
                 <span className="ops__hint">
                   {features.scheduler ? '统一调度引擎可用' : '当前后端未装配统一调度引擎'}
                 </span>
               )}
             </div>
-            {!features || !features.scheduler ? (
+            {unavailable.runtime ? (
+              <OpsEmpty>能力查询失败：{unavailable.runtime}</OpsEmpty>
+            ) : !features || !features.scheduler ? (
               <Unavailable feature="scheduler" what="统一调度引擎" />
             ) : unavailable.scheduler ? (
-              <Unavailable feature={unavailable.scheduler} what="调度查询" />
+              <OpsEmpty>调度查询失败：{unavailable.scheduler}</OpsEmpty>
             ) : schedules.length === 0 ? (
               <OpsEmpty>没有调度定义。</OpsEmpty>
             ) : (
@@ -718,7 +868,7 @@ export function SchedulePanel() {
                       <span className="tag">调度 · {item.kind ?? 'schedule'}</span>
                       <span className="acard__name"><ScheduleTitle item={item} /></span>
                       <span className={`taskpill taskpill--${statusTone(item.status)}`}>
-                        {statusText(item.status)}
+                        {item.status === 'active' ? '已启用' : item.status === 'completed' ? '调度已结束' : statusText(item.status)}
                       </span>
                     </div>
                     <div className="acard__flow">
@@ -733,11 +883,15 @@ export function SchedulePanel() {
                       </div>
                     </div>
                     <div className="acard__meta">
-                      <span>已触发 {item.fire_count ?? 0} 次</span>
-                      {item.last_fired_at && <span>上次 {formatTime(item.last_fired_at)}</span>}
+                      <span>错过时：{missedPolicy(item)}</span>
+                      {item.fire_count != null && <span>已触发 {item.fire_count} 次</span>}
                       <span className="ops__spacer" />
-                      <ScheduleActions item={item} busy={busy} act={act} />
+                      <ScheduleActions item={item} busy={busy || loading} act={act} />
                     </div>
+                    <div className="acard__meta"><span>最近结果：<ScheduleResult item={item} /></span></div>
+                    {item.kind === 'schedule' && item.execution_bound === true && (
+                      <div className="acard__meta"><span>写入和执行命令须逐次确认，不沿用会话授权。</span></div>
+                    )}
                     <details className="auto__more">
                       <summary>技术字段</summary>
                       <span>
@@ -745,12 +899,15 @@ export function SchedulePanel() {
                         {item.scope ? ` · scope=${item.scope}` : ''}
                         {item.timezone ? ` · timezone=${item.timezone}` : ''}
                         {item.version !== undefined ? ` · version=${item.version}` : ''}
+                        {item.last_trigger && <> · 上次触发 <code>{item.last_trigger.id}</code></>}
+                        {item.last_trigger?.delivery_session_id && <> · 实际会话 <code>{item.last_trigger.delivery_session_id}</code></>}
                       </span>
                     </details>
                   </article>
                 )
               })
             )}
+            {data?.moreSchedules && <OpsActionButton disabled={loading || busy} onClick={() => setSchedulePages(n => n + 1)}>加载更多调度</OpsActionButton>}
           </section>
 
           <section className="auto__group" aria-label="事件触发规则">
@@ -1021,7 +1178,8 @@ export function SchedulePanel() {
             <span className="auto__sidetitle">
               <Icon name="activity" size={14} /> 最近发生
             </span>
-            {timeline.length === 0 ? (
+            {unavailable.triggers && <OpsEmpty>调度历史暂不可用：{unavailable.triggers}</OpsEmpty>}
+            {timeline.length === 0 && !unavailable.triggers ? (
               <OpsEmpty>还没有触发记录。</OpsEmpty>
             ) : (
               timeline.map((event) => (

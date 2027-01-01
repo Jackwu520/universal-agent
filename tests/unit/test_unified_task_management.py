@@ -706,14 +706,18 @@ def test_default_advance_step_is_system_authority(tmp_path: Path) -> None:
 # —— FIX-02：只读工具不得充当本轮生成证据 ——
 
 
-async def _task_session_log(tmp_path: Path) -> SessionLog:
-    from universal_agent.kernel.ids import new_session_id
+async def _task_session_log(tmp_path: Path, *, session_id: str | None = None) -> SessionLog:
+    from universal_agent.kernel.ids import SessionId, new_session_id
     from universal_agent.session.store import JsonlStore
 
+    store = JsonlStore(tmp_path / "sessions")
+    sid = SessionId(session_id) if session_id is not None else new_session_id()
+    if store.session_dir(sid).exists():
+        return await SessionLog.load(store, FrozenClock(START), sid)
     return await SessionLog.create(
-        JsonlStore(tmp_path / "sessions"),
+        store,
         FrozenClock(START),
-        session_id=new_session_id(),
+        session_id=sid,
         cwd=str(tmp_path),
     )
 
@@ -899,11 +903,36 @@ async def _run_unified_round(
     runtime = SimpleNamespace(unified_tasks=svc, settings=SimpleNamespace(workspace=str(tmp_path)))
     return await execute_unified_task_round(
         runtime=runtime,
-        log=await _task_session_log(tmp_path),
+        log=await _task_session_log(tmp_path, session_id="s1"),
         agent=agent,
         task=svc.get(task_id),
         session_id="s1",
     )
+
+
+async def test_planless_round_rejects_unbound_session_without_using_budget(tmp_path: Path) -> None:
+    from types import SimpleNamespace
+
+    from universal_agent.task.rounds import execute_unified_task_round
+
+    svc = _svc(tmp_path)
+    task = svc.create("t1", "新任务", "整理资料并生成摘要", workspace=str(tmp_path))
+    svc.activate_for_session("t1", "s1")
+    agent = _StubAgent(svc, "t1", plan_on_turn=False)
+    wrong_log = await _task_session_log(tmp_path)
+    report = await execute_unified_task_round(
+        runtime=SimpleNamespace(
+            unified_tasks=svc, settings=SimpleNamespace(workspace=str(tmp_path))
+        ),
+        log=wrong_log,
+        agent=agent,
+        task=task,
+        session_id="s1",
+    )
+    assert not report.ran
+    assert not agent.sent
+    assert task.round_budget.used == 0 and not task.dispatch_pending
+    assert not any(entry.action.startswith("dispatch_") for entry in task.history)
 
 
 async def test_planless_task_first_execution_and_wait_input_cycle(tmp_path: Path) -> None:
@@ -944,11 +973,11 @@ async def test_planless_task_first_execution_and_wait_input_cycle(tmp_path: Path
     assert task2 is not None and task2.run_state == "wait_input"
     # 释放谓词：新 USER_MESSAGE 出现后 sweep 恢复驱动。
     watermark = svc.dispatch_watermark("t2", "dispatch_first_execution") or 0
-    empty_log = await _task_session_log(tmp_path)
+    empty_log = await _task_session_log(tmp_path, session_id="s1")
     assert svc.dispatch_watermark("t2", "dispatch_") is not None
     assert not _has_user_input_since(empty_log, watermark)
     assert not _unified_run_state_ready(svc, task2, empty_log)
-    reply_log = await _task_session_log(tmp_path)
+    reply_log = await _task_session_log(tmp_path, session_id="s1")
     reply_log.user_message("补充信息：……")
     assert _has_user_input_since(reply_log, watermark)
     assert _unified_run_state_ready(svc, task2, reply_log)

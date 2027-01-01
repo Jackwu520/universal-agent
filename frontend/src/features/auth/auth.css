@@ -1,0 +1,39 @@
+.ua-login {
+  display: grid; place-items: center; height: 100dvh; overflow: auto;
+  padding: max(20px, env(safe-area-inset-top)) 16px max(20px, env(safe-area-inset-bottom));
+  color: var(--ink); background: radial-gradient(ellipse at 30% 5%, var(--moss-soft), transparent 65%), var(--paper);
+}
+.ua-login__card {
+  width: min(100%, 410px); padding: clamp(20px, 5vw, 36px); border-radius: 20px;
+  background: var(--surface); border: 1px solid var(--rule); box-shadow: 0 12px 55px #1432220c;
+}
+.ua-login__brand { color: var(--moss-ink); font-weight: 650; letter-spacing: .04em; }
+.ua-login h1 { margin: 12px 0; font: 600 24px/1.4 var(--sans); }
+.ua-login p, .ua-devices p { color: var(--ink-2); font-size: 14px; line-height: 1.7; overflow-wrap: anywhere; }
+.ua-login form, .ua-login label, .ua-devices__body, .ua-devices__ticket { display: grid; gap: 10px; }
+.ua-login form { margin: 22px 0 10px; gap: 18px; }
+.ua-login input, :is(.ua-login, .ua-devices) button {
+  font: inherit; color: var(--ink); background: var(--surface); border: 1px solid var(--rule-2);
+  border-radius: 9px; padding: 9px 13px; min-height: 40px;
+}
+.ua-login input, .ua-login button { width: 100%; min-width: 0; min-height: 44px; font-size: 16px; }
+:is(.ua-login, .ua-devices) button:not(:disabled):hover { border-color: var(--moss); cursor: pointer; }
+:is(.ua-login, .ua-devices) button:disabled { opacity: .6; }
+:is(.ua-login, .ua-devices) .ua-auth-primary { color: var(--on-moss); background: var(--moss); border-color: var(--moss); }
+:is(.ua-login, .ua-devices) .ua-auth-error { color: var(--danger); }
+.ua-devices { margin-block: 16px; font-size: var(--fs-ui); }
+.ua-devices > button, .ua-devices__row, .ua-devices__actions { display: flex; align-items: center; justify-content: space-between; gap: 8px; flex-wrap: wrap; }
+.ua-devices > button { width: 100%; min-height: 48px; }
+.ua-devices :is(span, small, code, strong) { overflow-wrap: anywhere; }
+.ua-devices span, .ua-devices small { color: var(--ink-2); }
+.ua-devices small { display: block; margin-top: 4px; }
+.ua-devices__body { padding: 14px 0; }
+.ua-devices__row { padding: 9px 0; border-bottom: 1px solid var(--rule); }
+.ua-devices__row > div { min-width: 0; }
+.ua-devices__ticket, .ua-devices__confirm { padding: 14px; border-radius: 10px; background: var(--moss-soft); }
+.ua-devices__ticket code { user-select: all; font: 15px/1.5 var(--mono); }
+.ua-devices__confirm button + button { margin-left: 8px; }
+.ua-connection { font-size: var(--fs-xs); color: var(--ink-2); display: flex; align-items: center; gap: 6px; white-space: nowrap; }
+.ua-connection::before { content: ''; width: 7px; height: 7px; background: var(--amber); border-radius: 50%; }
+.ua-connection--live::before { background: var(--moss); }
+@media (max-width: 680px) { .ua-connection--live span { position: absolute; clip-path: inset(50%); } }

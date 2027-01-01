@@ -10,14 +10,47 @@ from __future__ import annotations
 from dataclasses import dataclass
 from datetime import datetime
 from enum import StrEnum
+from typing import Literal
 
-from pydantic import Field
+from pydantic import AwareDatetime, Field
 
 from universal_agent.model.types import StrictModel
 from universal_agent.security.permission import (
     DecisionKind,
     PermissionMode,
 )
+
+
+class OwnerDevice(StrictModel):
+    """一个配对设备对应一个可撤销会话。凭据摘要仅写授权文件，不进 API 投影。"""
+
+    id: str = Field(pattern=r"^dev_[a-f0-9]{32}$")
+    name: str = Field(min_length=1, max_length=60)
+    issued_at: AwareDatetime
+    expires_at: AwareDatetime
+    revoked_at: AwareDatetime | None
+    credential_digest: str = Field(pattern=r"^[a-f0-9]{64}$", repr=False)
+
+    def public(self) -> dict[str, str | None]:
+        return self.model_dump(mode="json", exclude={"credential_digest"})
+
+
+class AttachmentBinding(StrictModel):
+    """只认服务端实际落盘的原件、类型和旁路，不能用短 ID 或客户端路径授权。"""
+
+    sha256: str = Field(pattern=r"^[0-9a-f]{64}$")
+    suffixes: tuple[str, ...]
+    text_sha256: str | None = Field(default=None, pattern=r"^[0-9a-f]{64}$")
+
+
+class OwnerAccess(StrictModel):
+    version: Literal[1]
+    owner_id: str = Field(pattern=r"^owner_[a-f0-9]{32}$")
+    devices: dict[str, OwnerDevice]
+    # session_id -> 规范附件目录 -> attachment_id -> 原件。空映射是新会话，缺键不是。
+    sessions: dict[str, dict[str, dict[str, AttachmentBinding]]] = Field(default_factory=dict)
+    standalone_tasks: tuple[str, ...] = ()
+    deleting_sessions: tuple[str, ...] = ()
 
 
 class RiskLevel(StrEnum):
@@ -149,6 +182,12 @@ class ApprovalRecord(StrictModel):
     version: int = 1
     # B5：规则版本。审批指纹据此绑定策略版本；旧记录缺省为 None，保持可读。
     rule_version: str | None = None
+    # 旧记录无快照时保持未知，不能借用今天的会话目录或成员。
+    execution_root: str | None = None
+    source_member: str | None = None
+    source_session_id: str | None = None
+    # 原触发唯一、原等待者唯一。不能据此签发前台自动续跑凭据。
+    schedule_trigger_id: str | None = Field(default=None, min_length=1)
 
 
 class ApprovalToken(StrictModel):

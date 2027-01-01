@@ -151,6 +151,8 @@ class NotificationService:
     ) -> None:
         self._store = store
         self._channels: dict[str, NotificationChannel] = dict(channels or {})
+        # PENDING 也可能表示渠道已禁用、尚未投递。只对本进程实际在途的发送互斥。
+        self._delivering: set[str] = set()
         self._action_handler = action_handler
         self._max_retries = max_retries
         self._retry_backoff_s = retry_backoff_s
@@ -248,7 +250,7 @@ class NotificationService:
         )
         if not decision.allow:
             if decision.target_id is not None:
-                self._aggregate_notice(decision.target_id, request.title)
+                self._aggregate_notice(decision.target_id, request)
             return None
         note = Notification(
             id=f"n_{uuid.uuid4().hex[:20]}",
@@ -289,15 +291,21 @@ class NotificationService:
             c.name for c in self._store.list_channels() if c.enabled and c.name in self._channels
         ]
 
-    def _aggregate_notice(self, note_id: str, latest_title: str) -> None:
+    def _aggregate_notice(self, note_id: str, request: NoticeRequest) -> None:
         """同类通知聚合：更新原通知计数，不新建、不重复投递。"""
         note = self._store.get(note_id)
-        if note is None:
+        # 同一冷却键不代表同一对象；被抑制通知的标题不能附加到其他对象的历史。
+        if note is None or (note.session_id, note.task_id, note.approval_id, note.sensitivity) != (
+            request.session_id,
+            request.task_id,
+            request.approval_id,
+            request.sensitivity,
+        ):
             return
         count = int(note.attention.get("aggregated_count", note.aggregated_count)) + 1
         attention = dict(note.attention)
         attention["aggregated_count"] = count
-        suffix = f"\n[已聚合 {count} 条同类通知，最新：{latest_title[:120]}]"
+        suffix = f"\n[已聚合 {count} 条同类通知，最新：{request.title[:120]}]"
         body = (note.body + suffix)[:8_000]
         self._store.update(
             note.model_copy(
@@ -312,9 +320,18 @@ class NotificationService:
     # —— 可靠投递 ——
 
     async def _deliver(self, note: Notification) -> None:
+        if note.id in self._delivering:
+            return
+        self._delivering.add(note.id)
+        try:
+            await self._deliver_channels(note)
+        finally:
+            self._delivering.discard(note.id)
+
+    async def _deliver_channels(self, note: Notification) -> None:
         """向所有目标渠道投递；渠道异常隔离，单个失败不影响其他渠道与主流程。"""
         if note.is_expired(self._clock()):
-            self._store.update(note.model_copy(update={"delivery": DeliveryState.EXPIRED}))
+            self._store.update_delivery(note.model_copy(update={"delivery": DeliveryState.EXPIRED}))
             return
         any_accepted = False
         all_confirmed = True
@@ -389,7 +406,7 @@ class NotificationService:
             ):
                 note = note.model_copy(update={"delivery": DeliveryState.DELIVERY_UNKNOWN})
         # SUBMITTED 的可靠确认由渠道回调 confirm_delivery() 推进；这里只落已提交状态。
-        self._store.update(note)
+        self._store.update_delivery(note)
 
     def _render_for(self, note: Notification, channel_name: str) -> str:
         """按敏感等级与渠道可信度生成展示内容；第三方渠道只拿必要摘要。
@@ -428,14 +445,17 @@ class NotificationService:
 
     async def retry_failed(self, note_id: str) -> bool:
         """手动重发：仅 FAILED 可重发，重置为 PENDING 后投递。"""
-        note = self._store.get(note_id)
-        if note is None or note.delivery is not DeliveryState.FAILED:
+        note = self._store.take_retry(note_id)
+        if note is None:
             return False
-        self._store.update(note.model_copy(update={"delivery": DeliveryState.PENDING}))
-        await self._deliver(self._store.get(note_id) or note)
-        result = self._store.get(note_id) or note
-        self._emit_notify_state(result, "manual retry")
+        await self._redeliver(note, "manual retry")
         return True
+
+    async def _redeliver(self, note: Notification, reason: str) -> None:
+        await self._deliver(note)
+        current = self._store.get(note.id)
+        if current is not None:
+            self._emit_notify_state(current, reason)
 
     # —— 恢复 ——
 
@@ -443,9 +463,16 @@ class NotificationService:
         """服务重启后恢复：store 对账 + 重投 PENDING + 到期限时/重试。"""
         stats = self._store.recover()
         requeued = 0
-        for note in self._store.pending():
-            await self._deliver(note)
-            self._emit_notify_state(self._store.get(note.id) or note, "recover redelivery")
+        for candidate in self._store.pending():
+            if candidate.id in self._delivering:
+                continue
+            note = self._store.get(candidate.id)
+            if note is None or note.delivery is not DeliveryState.PENDING:
+                continue
+            if note.feedback.snoozed_until is not None:
+                # 交给下方到期扫描，不能启动时先发、随后再发，也不能抢跑未来的提醒。
+                continue
+            await self._redeliver(note, "recover redelivery")
             requeued += 1
         stats["redelivered"] = requeued
         for key, value in (await self.process_retries()).items():
@@ -458,15 +485,11 @@ class NotificationService:
         """有限重试 + 退避：只处理到期的 FAILED，超过上限的保持 FAILED 等手动重发。"""
         now = self._clock()
         processed = 0
-        for note in self._store.retry_due(now):
-            if note.retry_count >= self._max_retries:
-                self._store.update(note.model_copy(update={"next_retry_at": None}))
+        for candidate in self._store.retry_due(now):
+            note = self._store.take_retry(candidate.id, due_at=now, retry_limit=self._max_retries)
+            if note is None:
                 continue
-            self._store.update(
-                note.model_copy(update={"delivery": DeliveryState.PENDING, "next_retry_at": None})
-            )
-            await self._deliver(self._store.get(note.id) or note)
-            self._emit_notify_state(self._store.get(note.id) or note, "retry")
+            await self._redeliver(note, "retry")
             processed += 1
         return {"processed": processed}
 
@@ -474,18 +497,20 @@ class NotificationService:
         """稍后提醒到期后重新投递；已读/确认状态保持不变。"""
         now = self._clock()
         processed = 0
-        for note in self._store.snoozed_due(now):
-            feedback = note.feedback.model_copy(deep=True)
-            feedback.snoozed_until = None
-            self._store.update(
-                note.model_copy(
-                    update={
-                        "feedback": feedback,
-                        "delivery": DeliveryState.PENDING,
-                    }
-                )
-            )
-            await self._deliver(self._store.get(note.id) or note)
+        for candidate in self._store.snoozed_due(now):
+            if candidate.id in self._delivering:
+                continue
+            # 禁用或缺失渠道不算尝试。保留已落盘的到期意图，后续 tick 与重启走同一路径。
+            current = self._store.get(candidate.id)
+            if current is None or not any(
+                name in self._channels and (cfg := self._store.get_channel(name)) and cfg.enabled
+                for name in current.channels
+            ):
+                continue
+            note = self._store.take_snooze(candidate.id, now)
+            if note is None:
+                continue
+            await self._deliver(note)
             processed += 1
         return {"processed": processed}
 

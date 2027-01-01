@@ -1,14 +1,11 @@
 /**
- * 通知中心：把 `/notices` 长连接推来的通知留在界面上可回看。
- *
- * FE-04 起优先使用后端通知历史 `GET /notices/history`（进程内有界缓冲，最多 200 条，
- * 重启清空，`persistent: false` 如实标注）；旧后端没有该接口时回退到本页内存记录，
- * 不伪造持久化。已读状态由 `POST /notices/ack` 记录在后端（进程内）。
+ * 统一通知服务提供跨端站内记录。进程内实时动态是独立的兼容视图，
+ * 它的数字游标不能与持久通知 ID 混用，打开面板也不能替用户确认站内通知。
  */
 
-import { useCallback, useRef, useState } from 'react'
+import { useCallback, useEffect, useRef, useState } from 'react'
 
-import type { NoticeHistoryItem } from '../../core/contracts/types'
+import type { InboxNotification, NoticeHistoryItem } from '../../core/contracts/types'
 import { formatClock } from '../../shared/format'
 import { Icon } from '../../shared/Icon'
 import { useClickOutside, useEscape } from '../../shared/useDismiss'
@@ -19,6 +16,8 @@ export interface NoticeRecord {
   source: string
   at: number
   hint?: string
+  sessionId?: string | null
+  taskId?: string | null
   /** 来自常驻通知流（/notices）还是当前会话的流内通知（agent/notice 帧）。 */
   channel: 'notices' | 'turn'
 }
@@ -35,16 +34,27 @@ interface NoticeCenterProps {
   onAck?: (lastId?: number) => void
   onClear?: () => void
   onOpenSession?: (id: string) => void
+  onOpenTask?: (id: string) => void
+  inbox?: InboxNotification[] | null
+  loading?: boolean
+  saving?: string | null
+  error?: string
+  onRefresh?: () => void
+  onRetry?: () => void
+  onMarkRead?: (id: string, read: boolean) => void
 }
 
 interface Row {
   key: string
-  id: number
+  id: number | string
   text: string
   source: string
   at: number
   type: string
   sessionId: string | null
+  taskId: string | null
+  read?: boolean
+  title?: string
   hint?: string
 }
 
@@ -59,6 +69,9 @@ const SOURCE_LABEL: Record<string, string> = {
   schedule: '调度',
   notice: '通知',
   system: '系统',
+  heartbeat: '心跳',
+  proactive: '主动建议',
+  agent: '智能体',
 }
 
 function sourceLabel(source: string): string {
@@ -82,6 +95,7 @@ function historyRows(history: NoticeHistoryItem[]): Row[] {
     at: toMillis(item.at),
     type: item.type,
     sessionId: item.session_id ?? null,
+    taskId: typeof item.data?.task_id === 'string' ? item.data.task_id : null,
   }))
 }
 
@@ -93,7 +107,18 @@ function localRows(items: NoticeRecord[]): Row[] {
     source: item.source,
     at: item.at,
     type: item.hint ?? '',
-    sessionId: null,
+    sessionId: item.sessionId ?? null,
+    taskId: item.taskId ?? null,
+  }))
+}
+
+function inboxRows(items: InboxNotification[]): Row[] {
+  return items.map(item => ({
+    key: `n-${item.id}`, id: item.id, text: item.body, title: item.title,
+    source: item.source, type: item.type, at: toMillis(item.created_at),
+    read: item.feedback.read, sessionId: item.session_id ?? null,
+    // 早期恢复通知在无独立任务时用审批号作去重占位。
+    taskId: item.task_id && item.task_id !== item.approval_id ? item.task_id : null,
   }))
 }
 
@@ -108,39 +133,75 @@ export function NoticeCenter({
   onAck,
   onClear,
   onOpenSession,
+  onOpenTask,
+  inbox = null,
+  loading = false,
+  saving,
+  error,
+  onRefresh,
+  onRetry,
+  onMarkRead,
 }: NoticeCenterProps) {
   const [open, setOpen] = useState(false)
   const [seenAt, setSeenAt] = useState(0)
   const [sourceFilter, setSourceFilter] = useState<string>('all')
+  const [temporary, setTemporary] = useState(false)
   const rootRef = useRef<HTMLDivElement>(null)
 
-  const rows = historyAvailable ? historyRows(history) : localRows(items)
-  const unread = historyAvailable
-    ? (backendUnread ?? rows.filter((row) => row.id > ackId).length)
+  const showInbox = inbox !== null && !temporary
+  const rows = showInbox ? inboxRows(inbox) : historyAvailable ? historyRows(history) : localRows(items)
+  const temporaryUnread = historyAvailable
+    ? (backendUnread ?? history.filter(row => row.id > ackId).length)
     : items.filter((item) => item.id > seenAt).length
+  const unread = inbox !== null ? inbox.filter(note => !note.feedback.read).length : temporaryUnread
+  const pageUnread = showInbox ? unread : temporaryUnread
 
   const sources = Array.from(new Set(rows.map((row) => row.source || '')))
+  const activeSource = sources.includes(sourceFilter) ? sourceFilter : 'all'
   const visibleRows = rows.filter(
-    (row) => sourceFilter === 'all' || (row.source || '') === sourceFilter,
+    (row) => activeSource === 'all' || (row.source || '') === activeSource,
   )
 
   const close = useCallback(() => setOpen(false), [])
   useClickOutside(rootRef, open, close, { event: 'mousedown' })
   useEscape(open, close, { target: 'document' })
 
+  // 一次显式查看最多确认一次。旧后端可能在面板打开以后才返回 404。
+  const acknowledged = useRef(false)
+  const lastId = history.at(-1)?.id ?? 0
+  useEffect(() => {
+    if (!open || showInbox || acknowledged.current || !historyAvailable || !lastId) return
+    if (inbox === null && loading) return
+    acknowledged.current = true
+    if (lastId > ackId) onAck?.(lastId)
+  }, [open, showInbox, historyAvailable, lastId, inbox, loading, ackId, onAck])
+
+  const viewTemporary = (next: boolean) => {
+    acknowledged.current = false
+    setSourceFilter('all')
+    setTemporary(next)
+    if (next && !historyAvailable && items.length > 0) {
+      setSeenAt(items[items.length - 1].id)
+    }
+  }
+
   const toggle = () => {
-    setOpen((prev) => {
-      const next = !prev
-      if (next) {
-        if (historyAvailable) {
-          const lastId = rows.length > 0 ? rows[rows.length - 1].id : 0
-          if (lastId > 0) onAck?.(lastId)
-        } else if (items.length > 0) {
-          setSeenAt(items[items.length - 1].id)
-        }
-      }
-      return next
-    })
+    if (!open) {
+      viewTemporary(inbox === null && !loading)
+      onRefresh?.()
+    }
+    setOpen(!open)
+  }
+
+  const destination = (row: Row) => {
+    const approval = row.source === 'approval' || row.type === 'approval_requested'
+    if (row.taskId && onOpenTask && !(approval && row.sessionId)) {
+      return { label: '查看任务', open: () => onOpenTask(row.taskId!) }
+    }
+    if (row.sessionId && onOpenSession) {
+      return { label: '打开会话', open: () => onOpenSession(row.sessionId!) }
+    }
+    return null
   }
 
   return (
@@ -160,20 +221,30 @@ export function NoticeCenter({
         <div className="noticecenter__panel" role="dialog" aria-label="通知中心">
           <div className="noticecenter__head">
             <span>
-              通知{historyAvailable ? '（后端历史）' : '（本次打开页面期间）'}
-              {unread > 0 ? ` · ${unread} 条未读` : ''}
+              {showInbox ? '站内通知' : historyAvailable ? '通知（后端历史）' : '通知（本次打开页面期间）'}
+              {pageUnread > 0 ? ` · ${pageUnread} 条未读` : ''}
             </span>
-            {!historyAvailable && items.length > 0 && (
+            {onRefresh && <button type="button" className="btn btn--ghost btn--tiny" onClick={onRetry ?? onRefresh}>
+              {loading ? '重新同步' : '刷新'}
+            </button>}
+            {!showInbox && !historyAvailable && items.length > 0 && (
               <button type="button" className="btn btn--ghost btn--tiny" onClick={onClear}>
                 清空
               </button>
             )}
           </div>
+          {inbox !== null && (
+            <div className="noticecenter__filters" role="group" aria-label="通知记录类型">
+              <button type="button" className={`noticecenter__filter${showInbox ? ' is-on' : ''}`} aria-pressed={showInbox} onClick={() => viewTemporary(false)}>站内收件箱</button>
+              <button type="button" className={`noticecenter__filter${!showInbox ? ' is-on' : ''}`} aria-pressed={!showInbox} onClick={() => viewTemporary(true)}>临时动态</button>
+            </div>
+          )}
+          {error && <p className="noticecenter__hint" role="alert">{error}</p>}
           {sources.length > 1 && (
             <div className="noticecenter__filters" role="tablist" aria-label="通知来源筛选">
               <button
                 type="button"
-                className={`noticecenter__filter${sourceFilter === 'all' ? ' is-on' : ''}`}
+                className={`noticecenter__filter${activeSource === 'all' ? ' is-on' : ''}`}
                 onClick={() => setSourceFilter('all')}
               >
                 全部
@@ -182,7 +253,7 @@ export function NoticeCenter({
                 <button
                   key={source || 'other'}
                   type="button"
-                  className={`noticecenter__filter${sourceFilter === source ? ' is-on' : ''}`}
+                  className={`noticecenter__filter${activeSource === source ? ' is-on' : ''}`}
                   onClick={() => setSourceFilter(source)}
                 >
                   {sourceLabel(source)}
@@ -192,43 +263,49 @@ export function NoticeCenter({
           )}
           {visibleRows.length === 0 ? (
             <p className="noticecenter__empty">
-              还没有通知。审批请求、任务状态变化、调度触发与提醒会出现在这里。
+              {loading ? '正在同步通知…' : error ? '暂时没有可显示的记录。' : showInbox ? '暂无站内通知。' : '暂无临时动态。'}
             </p>
           ) : (
             <ul className="noticecenter__list">
-              {[...visibleRows].reverse().map((row) => (
+              {[...visibleRows].reverse().map((row) => {
+                const target = destination(row)
+                const unreadRow = row.read === false || (historyAvailable && typeof row.id === 'number' && row.id > ackId)
+                return (
                 <li
                   key={row.key}
-                  className={`noticecenter__item${
-                    historyAvailable && row.id > ackId ? ' is-unread' : ''
-                  }${row.sessionId && onOpenSession ? ' is-link' : ''}`}
+                  className={`noticecenter__item${unreadRow ? ' is-unread' : ''}`}
                   title={row.hint || row.type || undefined}
-                  onClick={
-                    row.sessionId && onOpenSession
-                      ? () => {
-                          setOpen(false)
-                          onOpenSession(row.sessionId as string)
-                        }
-                      : undefined
-                  }
                 >
                   <div className="noticecenter__meta">
                     <span className="tag">{sourceLabel(row.source)}</span>
                     <span className="noticecenter__time">
                       {formatClock(row.at, { unit: 'millis' })}
                     </span>
+                    {typeof row.id === 'string' && onMarkRead && (
+                      <button type="button" className="btn btn--ghost btn--tiny" disabled={!!saving}
+                        onClick={() => onMarkRead(String(row.id), !row.read)}>
+                        {saving === row.id ? '保存中…' : row.read ? '标为未读' : '标为已读'}
+                      </button>
+                    )}
                   </div>
-                  <div className="noticecenter__text">{row.text}</div>
+                  {row.title && row.title !== row.text && <strong className="noticecenter__title">{row.title}</strong>}
+                  {target ? (
+                    <button type="button" className="noticecenter__target" onClick={() => { close(); target.open() }}>
+                      <span className="noticecenter__text">{row.text}</span>
+                      <span className="noticecenter__go">{target.label} →</span>
+                    </button>
+                  ) : <div className="noticecenter__text">{row.text}</div>}
                 </li>
-              ))}
+                )
+              })}
             </ul>
           )}
           <p className="noticecenter__hint">
-            {historyAvailable
+            {showInbox ? '站内记录可跨设备补读。标为已读不会批准操作，也不代表系统推送已送达。' : historyAvailable
               ? persistent
                 ? '通知历史由后端持久化。'
                 : historyNote ||
-                  '通知历史保存在后端服务进程内（最多 200 条，重启清空）；持久化通知由后端后续提供。'
+                  '临时动态保存在后端进程内，重启清空。'
               : '通知由后端推送；刷新页面后不保留历史（当前后端暂无通知历史接口）。'}
           </p>
         </div>

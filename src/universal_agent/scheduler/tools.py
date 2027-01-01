@@ -270,6 +270,25 @@ def _scheduler_engine(ctx: ToolContext) -> UnifiedScheduler:
     return ctx.require("scheduler", UnifiedScheduler)
 
 
+async def _execution_root(ctx: ToolContext, target: object) -> str | None:
+    # 根与授权由当前真实会话的宿主核实，绝不接受模型参数中的路径或权限标志。
+    check = ctx.services.get("schedule_root")
+    if not callable(check) or not isinstance(target, str) or not target or not ctx.session_id:
+        return None
+    root = await check(ctx.session_id, target)
+    return root if isinstance(root, str) and root else None
+
+
+async def _own_schedule(ctx: ToolContext, schedule: ScheduleDefinition) -> bool:
+    if (
+        schedule.kind is not ScheduleKind.SCHEDULE
+        or schedule.payload.get("created_by") != ctx.session_id
+    ):
+        return False
+    root = await _execution_root(ctx, schedule.payload.get("session_id"))
+    return root is not None and root == schedule.payload.get("execution_root")
+
+
 def _fmt_timing(timing: ScheduleTiming) -> str:
     if timing.type is ScheduleType.ONE_SHOT:
         return f"at {timing.run_at.isoformat() if timing.run_at else '?'}"
@@ -355,7 +374,17 @@ def build_schedule_tools() -> list[ToolDefinition]:
         session_id = args.session_id or (
             ctx.session_id if isinstance(ctx.session_id, str) and ctx.session_id else None
         )
+        if args.new_session and args.session_id is not None:
+            return ToolOutcome(content="新建会话与指定目标不能同时使用", is_error=True)
+        if not args.prompt.strip() or not args.name.strip():
+            return ToolOutcome(content="调度名称和提示词不能为空", is_error=True)
+        root = await _execution_root(ctx, session_id)
+        if not root:
+            return ToolOutcome(
+                content="无法确认定时执行宿主或同项目的来源、目标会话", is_error=True
+            )
         payload: dict[str, Any] = {
+            "execution_root": root,
             "name": args.name.strip(),
             "prompt": args.prompt,
             "new_session": bool(args.new_session),
@@ -376,7 +405,7 @@ def build_schedule_tools() -> list[ToolDefinition]:
             return ToolOutcome(content=f"创建调度失败：{exc}", is_error=True)
         next_fire = schedule.next_fire_at.isoformat() if schedule.next_fire_at else "-"
         return ToolOutcome(
-            content=f"已创建调度 [{schedule.id}] {args.name.strip()}：下次触发 {next_fire}",
+            content=f"已创建调度 [{schedule.id}] {args.name.strip()}：下次触发 {next_fire}。写入与执行仍须逐次确认。",
             value={"id": schedule.id, "next_fire_at": next_fire, "status": schedule.status.value},
         )
 
@@ -393,13 +422,15 @@ def build_schedule_tools() -> list[ToolDefinition]:
                 for item in items
                 if item.status not in (ScheduleStatus.PAUSED, ScheduleStatus.COMPLETED)
             ]
+        items = [item for item in items if await _own_schedule(ctx, item)]
         if not items:
             return ToolOutcome(content="（没有调度任务）", value={"count": 0, "schedules": []})
-        triggers = await asyncio.to_thread(scheduler.list_triggers, kind=ScheduleKind.SCHEDULE)
         last_by_schedule: dict[str, TriggerRecord] = {}
-        for trigger in triggers:
-            if trigger.schedule_id:
-                last_by_schedule[trigger.schedule_id] = trigger
+        for item in items:
+            if item.last_trigger_id:
+                trigger = scheduler.get_trigger(item.last_trigger_id)
+                if trigger and trigger.schedule_id == item.id and trigger.payload == item.payload:
+                    last_by_schedule[item.id] = trigger
         lines = [_fmt_schedule(item, last_by_schedule.get(item.id)) for item in items]
         return ToolOutcome(
             content=f"共 {len(items)} 条调度：\n" + "\n".join(lines),
@@ -414,6 +445,9 @@ def build_schedule_tools() -> list[ToolDefinition]:
                         if item.next_fire_at
                         else None,
                         "fire_count": item.fire_count,
+                        "last_status": last_by_schedule[item.id].status.value
+                        if item.id in last_by_schedule
+                        else None,
                         "timing": item.timing.model_dump(mode="json"),
                         "timezone": item.timezone,
                     }
@@ -425,17 +459,22 @@ def build_schedule_tools() -> list[ToolDefinition]:
     async def schedule_delete(ctx: ToolContext, args: ScheduleDeleteArgs) -> ToolOutcome:
         scheduler = _scheduler_engine(ctx)
         schedule = await asyncio.to_thread(scheduler.get_schedule, args.id)
-        if schedule is None or schedule.kind is not ScheduleKind.SCHEDULE:
+        if schedule is None or not await _own_schedule(ctx, schedule):
             return ToolOutcome(content=f"没有找到调度 {args.id}", is_error=True)
         if schedule.status is ScheduleStatus.CANCELLED:
             return ToolOutcome(content=f"调度 {args.id} 已经删除", value={"deleted": True})
-        await asyncio.to_thread(scheduler.cancel_schedule, args.id)
+        try:
+            await asyncio.to_thread(
+                scheduler.cancel_schedule, args.id, expected_version=schedule.version
+            )
+        except (KeyError, ValueError):
+            return ToolOutcome(content="调度已变更，请刷新", is_error=True)
         return ToolOutcome(content=f"已删除调度 {args.id}", value={"deleted": True, "id": args.id})
 
     async def schedule_toggle(ctx: ToolContext, args: ScheduleToggleArgs) -> ToolOutcome:
         scheduler = _scheduler_engine(ctx)
         schedule = await asyncio.to_thread(scheduler.get_schedule, args.id)
-        if schedule is None or schedule.kind is not ScheduleKind.SCHEDULE:
+        if schedule is None or not await _own_schedule(ctx, schedule):
             return ToolOutcome(content=f"没有找到调度 {args.id}", is_error=True)
         try:
             if args.enabled:
@@ -443,13 +482,17 @@ def build_schedule_tools() -> list[ToolDefinition]:
                     return ToolOutcome(
                         content=f"调度 {args.id} 已经是启用状态", value={"status": "active"}
                     )
-                updated = await asyncio.to_thread(scheduler.resume_schedule, args.id)
+                updated = await asyncio.to_thread(
+                    scheduler.resume_schedule, args.id, expected_version=schedule.version
+                )
             else:
                 if schedule.status is ScheduleStatus.PAUSED:
                     return ToolOutcome(
                         content=f"调度 {args.id} 已经是暂停状态", value={"status": "paused"}
                     )
-                updated = await asyncio.to_thread(scheduler.pause_schedule, args.id)
+                updated = await asyncio.to_thread(
+                    scheduler.pause_schedule, args.id, expected_version=schedule.version
+                )
         except (KeyError, ValueError) as exc:
             return ToolOutcome(content=f"切换调度状态失败：{exc}", is_error=True)
         return ToolOutcome(
@@ -464,9 +507,11 @@ def build_schedule_tools() -> list[ToolDefinition]:
                 "创建定时任务：到点向会话注入 prompt 并自动运行一轮。支持 once（at/delay_minutes）、"
                 "interval（interval_minutes）、cron（5 字段：分 时 日 月 周，如 `0 9 * * 1-5`）。"
                 "仅当用户明确要求定时/循环执行时才创建，创建前先向用户确认执行内容与频率。"
+                "批准创建只允许按计划运行，写入或执行命令仍要逐次批准。"
             ),
             args_model=ScheduleCreateArgs,
             handler=schedule_create,
+            always_confirm=True,
             danger=DangerLevel.WRITE,
             category="schedule",
             timeout_s=15.0,
@@ -495,6 +540,7 @@ def build_schedule_tools() -> list[ToolDefinition]:
             description="启用或暂停定时任务（enabled=true 恢复，false 暂停）。",
             args_model=ScheduleToggleArgs,
             handler=schedule_toggle,
+            always_confirm=True,
             danger=DangerLevel.WRITE,
             category="schedule",
             timeout_s=15.0,

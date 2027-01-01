@@ -1,8 +1,8 @@
-import { useEffect, useState } from 'react'
+import { useEffect, useRef, useState } from 'react'
 import { api, errorText } from '../../core/api/client'
 import type { ScheduleView, SessionMeta } from '../../core/contracts/types'
 import { Icon } from '../../shared/Icon'
-import { ScheduleActions, ScheduleTitle, ScheduleWhen } from '../ops/SchedulePanel'
+import { ScheduleActions, ScheduleResult, ScheduleTitle, ScheduleWhen } from '../ops/SchedulePanel'
 import { taskBucket, taskTitle, type TaskView } from './taskModel'
 import { loadTaskOverview } from './taskService'
 
@@ -23,19 +23,23 @@ export function TaskShelf({ sessions, refreshToken, visible, onTask, onSchedules
   const [planFailure, setPlanFailure] = useState(false)
   const [revision, setRevision] = useState(0)
   const [saving, setSaving] = useState(false)
+  const planWrite = useRef(false)
+  const planRead = useRef(0)
   const [message, setMessage] = useState('')
 
   // 通知断开或从其他设备操作后，回到窗口也能取得新进度。
   useEffect(() => {
     if (!visible) return
-    const refresh = () => { if (!document.hidden) setRevision(n => n + 1) }
+    const refresh = () => { if (!document.hidden && !planWrite.current) setRevision(n => n + 1) }
     window.addEventListener('focus', refresh)
-    const timer = tasks.length ? window.setInterval(refresh, 30000) : undefined
+    document.addEventListener('visibilitychange', refresh)
+    const timer = window.setInterval(refresh, 30000)
     return () => {
       window.removeEventListener('focus', refresh)
+      document.removeEventListener('visibilitychange', refresh)
       window.clearInterval(timer)
     }
-  }, [visible, tasks.length])
+  }, [visible])
 
   useEffect(() => {
     if (!visible) return
@@ -49,27 +53,52 @@ export function TaskShelf({ sessions, refreshToken, visible, onTask, onSchedules
           setTasks(tasks.filter(t => taskBucket(t) !== 'done'))
         })
         .catch(() => { if (!signal.aborted) setFailure(true) })
-      void api.schedules?.({ limit: 50, includeCancelled: false }, signal)
-        .then(({ items }) => {
-          if (signal.aborted) return
-          setPlanFailure(false)
-          setPlans(items.filter(plan => ['active', 'paused'].includes(plan.status ?? '')))
-        })
-        .catch(() => { if (!signal.aborted) setPlanFailure(true) })
     }, 160)
     return () => { clearTimeout(timer); controller.abort() }
   }, [sessions, refreshToken, visible, revision])
 
+  // 定时计划与普通任务的会话列表无关；切走时撤下旧快照，回来等重新鉴权后再展示。
+  useEffect(() => {
+    if (!visible) {
+      setPlans([])
+      setMessage('')
+      return
+    }
+    const controller = new AbortController()
+    const { signal } = controller
+    const read = ++planRead.current
+    const timer = window.setTimeout(() => {
+      if (planWrite.current || read !== planRead.current) return
+      void api.schedules?.({ limit: 50, includeCancelled: false }, signal)
+        .then(({ items }) => {
+          if (signal.aborted || read !== planRead.current) return
+          setPlanFailure(false)
+          setPlans(items.filter(plan => ['active', 'paused'].includes(plan.status ?? '')))
+        })
+        .catch(() => {
+          if (signal.aborted || read !== planRead.current) return
+          setPlans([])
+          setPlanFailure(true)
+        })
+        .finally(() => { if (!signal.aborted && read === planRead.current) setSaving(false) })
+    }, 160)
+    return () => { clearTimeout(timer); controller.abort() }
+  }, [refreshToken, visible, revision])
+
   const act = async (action: () => Promise<unknown>, ok: string) => {
+    if (planWrite.current || saving) return
+    planWrite.current = true
+    planRead.current += 1
     setSaving(true)
     try {
       await action()
       setMessage(ok)
-      setRevision(n => n + 1)
     } catch (err) {
-      setMessage(errorText(err))
+      setPlans([])
+      setMessage(`操作未确认，已请求最新状态，请核实后再操作。${errorText(err)}`)
     } finally {
-      setSaving(false)
+      planWrite.current = false
+      setRevision(n => n + 1)
     }
   }
 
@@ -91,7 +120,7 @@ export function TaskShelf({ sessions, refreshToken, visible, onTask, onSchedules
           {tasks.length > 5 && <button className="shelf-row" onClick={() => onTask()}>查看全部任务</button>}
         </div>
       )}
-      {plans.length > 0 && (
+      {visible && plans.length > 0 && (
         <div className="shelf">
           <button className="session-list__label" type="button" onClick={onSchedules}>定时任务 ›</button>
           {plans.slice(0, 4).map(plan => (
@@ -102,6 +131,7 @@ export function TaskShelf({ sessions, refreshToken, visible, onTask, onSchedules
               </summary>
               <div className="shelf-controls">
                 <p><ScheduleWhen item={plan} /></p>
+                <p>最近结果：<ScheduleResult item={plan} /></p>
                 <ScheduleActions item={plan} busy={saving || planFailure} act={act} />
               </div>
             </details>

@@ -10,27 +10,21 @@
 from __future__ import annotations
 
 import asyncio
-import base64
 import contextlib
-import re
 from collections.abc import AsyncIterator
 from typing import Any, Literal
 
 from fastapi import APIRouter, HTTPException, Query, Request
-from fastapi.responses import Response, StreamingResponse
+from fastapi.responses import StreamingResponse
 from pydantic import BaseModel, Field
 
-from universal_agent.attachment.store import (
-    ChatAttachmentStore,
-    StoredAttachment,
-)
+from universal_agent.interfaces.api.auth import require_session, session_visible, task_visible
 from universal_agent.interfaces.api.common import require_admin_token, sse_frame
 from universal_agent.interfaces.api.product_support import (
     ApiDeps,
     emit_product_event,
     error_bad_request,
     error_conflict,
-    feature_unavailable,
     page_slice,
     parse_offset_cursor,
     require_loopback,
@@ -42,14 +36,17 @@ from universal_agent.interfaces.api.product_views import (
     last_assistant_summary,
     recovery_view,
     reverify_goal,
+    serialize_execution_trace,
     serialize_legacy_goal_view,
     serialize_task,
     serialize_unified_task_view,
     session_workspace,
     task_projection,
 )
-from universal_agent.interfaces.api.support import _require_trusted_origin
+from universal_agent.interfaces.api.routes_attachments import register_attachment_routes
+from universal_agent.interfaces.api.support import _require_trusted_origin, bound_workspace_root
 from universal_agent.kernel.cancel import CancelCause
+from universal_agent.kernel.errors import SessionError
 from universal_agent.kernel.goal import (
     Goal,
     GoalAction,
@@ -70,7 +67,7 @@ from universal_agent.task.driver import (
     TaskStatus,
     assess_task,
 )
-from universal_agent.task.rounds import bound_task_for_session
+from universal_agent.task.rounds import _resolve_round, _RoundTarget, bound_task_for_session
 from universal_agent.task.service import TaskManagementError
 from universal_agent.task.verification import shell_sandbox_of
 
@@ -78,8 +75,6 @@ from universal_agent.task.verification import shell_sandbox_of
 _MAX_TASK_SCAN = 400
 # 会话事件回放单次上限。
 _MAX_EVENT_REPLAY = 2_000
-
-_ATTACHMENT_ID_RE = re.compile(r"^(?:att|view)-[0-9a-f]{16}$")
 
 
 class GoalControlRequest(BaseModel):
@@ -100,49 +95,6 @@ class CancelRequest(BaseModel):
 
     scope: Literal["turn", "driver", "all"] = "all"
     reason: str | None = Field(default=None, max_length=500)
-
-
-class AttachmentUpload(BaseModel):
-    name: str | None = Field(default=None, max_length=200)
-    mime: str = Field(default="application/octet-stream", max_length=100)
-    data_base64: str = Field(min_length=1, max_length=30_000_000)
-
-
-def _chat_attachment_store(rt: Any) -> ChatAttachmentStore:
-    """从 runtime 的 settings 现造附件 store（无状态，可每次造；目录是共享的）。
-
-    不塞进 Runtime 构造器：那会碰十几个测试与装配点，而这里真正需要的只是两个
-    路径常量。目录由 `settings.attachments_dir` 给出，与手机截图共用同一个根。
-    """
-    settings = getattr(rt, "settings", None)
-    if settings is None:
-        raise feature_unavailable("attachments", "当前装配没有 settings")
-    workspace = getattr(settings, "workspace", None)
-    attachments_dir = getattr(settings, "attachments_dir", None)
-    if workspace is None or attachments_dir is None:
-        raise feature_unavailable("attachments", "当前装配缺少工作区或附件目录配置")
-    return ChatAttachmentStore(attachments_dir, workspace)
-
-
-def _attachment_view(
-    session_id: str, stored: StoredAttachment, *, multimodal_send: bool
-) -> dict[str, Any]:
-    """把落盘结果转成前端/API 都能用的引用。"""
-    return {
-        "attachment_id": stored.attachment_id,
-        "session_id": session_id,
-        "name": stored.name,
-        "mime": stored.mime,
-        "category": stored.category,
-        "size": stored.size,
-        "sha256": stored.sha256,
-        "workspace_path": stored.workspace_path,
-        "text_path": stored.text_path,
-        "extracted": stored.extracted,
-        "preview": stored.preview,
-        "url": f"/sessions/{session_id}/attachments/{stored.attachment_id}",
-        "multimodal_send": multimodal_send,
-    }
 
 
 def _goal_conflict(exc: Exception, current: Any) -> HTTPException:
@@ -360,6 +312,78 @@ def register_task_routes(
             "evidence": evidence,
         }
 
+    def _stop_current(session_id: str, reason: str, *, driver_signalled: bool = False) -> bool:
+        # 仅无体、turn、all 停当前句柄；driver 不能从共享表猜测所有权。
+        handles = _group_run_handles(state, session_id)
+        runner = state.runners.get(session_id)
+        if runner is not None:
+            handles = [handle for handle in handles if handle is not runner]
+            if not driver_signalled:
+                handles.append(runner)
+        for handle in handles:
+            handle.cancel(CancelCause.USER, reason=reason)
+        return driver_signalled or bool(handles)
+
+    async def _pause_for_stop(
+        rt: Any,
+        session_id: str,
+        reason: str,
+        target: _RoundTarget | None,
+        signalled: bool,
+    ) -> tuple[bool, bool, Goal | None]:
+        """正式任务同步暂停；旧 Goal 只在没有真实后台执行者时由本请求写。"""
+        tasks = rt.unified_tasks
+        if tasks.archive_blocks_dispatch(session_id):
+            return False, False, None
+        unified = bound_task_for_session(tasks, session_id)
+        if unified is not None:
+            if target is not None and not target.matches_task(unified, running=signalled):
+                return False, False, None
+            if unified.status not in (UnifiedTaskStatus.ACTIVE, UnifiedTaskStatus.BLOCKED):
+                return False, False, None
+            paused = tasks.pause(unified.id, actor=TaskActor.USER, reason=reason)
+            return paused.status is UnifiedTaskStatus.PAUSED, False, None
+        if signalled or (target is not None and target.source != "goal"):
+            return False, False, None
+        try:
+            log, _ = await _shared_log(session_id)
+        except HTTPException:
+            # 群聊、外部会话等没有可写的内置 Goal；不能把截住排队等同于持久暂停。
+            return False, False, None
+        current = fold_goal(log.events)
+        if current is not None and current.phase is GoalPhase.PAUSED and log.has_unflushed:
+            # 首次请求的 append 可能已入缓冲但 flush 失败。显式重试只补落盘，
+            # 不再追加暂停事件，不把缓存的 PAUSED 当作持久回执。
+            if tasks.archive_blocks_dispatch(session_id) or bound_task_for_session(
+                tasks, session_id
+            ):
+                return False, False, None
+            if target is not None and not target.matches_pending_pause(rt, log):
+                raise HTTPException(409, detail="停止目标已变化，暂停保存状态待核实")
+            await log.flush(durable=True)
+            latest = fold_goal(log.events)
+            return False, latest == current, latest if not log.has_unflushed else None
+        if current is None or current.phase is not GoalPhase.ACTIVE:
+            return False, False, current
+        # 取常驻日志可能等待恢复；按扫描时同一规则复核绑定、项目和最后一条变更。
+        resolved = _resolve_round(rt, log, session_id)
+        if resolved is None or resolved[1] is not None or (target and target != resolved[0]):
+            return False, False, None
+        try:
+            updated = SessionGoalService(log, clock=rt.clock).apply(
+                GoalAction.PAUSE,
+                revision=current.revision,
+                author=GoalOrigin.USER,
+                turn=log.last_turn(),
+                step=0,
+            )
+        except GoalError as exc:
+            raise _goal_conflict(exc, current) from exc
+        await log.flush(durable=True)
+        latest = fold_goal(log.events)
+        confirmed = updated is not None and updated.phase is GoalPhase.PAUSED and latest == updated
+        return False, confirmed, latest
+
     @router.post("/sessions/{session_id}/cancel")
     async def cancel(
         session_id: str, request: Request, payload: CancelRequest | None = None
@@ -375,100 +399,70 @@ def register_task_routes(
 
         - `turn`：只取消当前在跑的轮次（不暂停正式任务）；
         - `driver`：只停后台驱动，并把绑定的正式任务落为可恢复的 paused；
-        - `all`：取消轮次 + 拒绝该会话待审批 + 暂停 active 目标与正式任务
+        - `all`：取消轮次 + 拒绝该会话待审批 + 暂停绑定任务或无绑定的 active 目标
           （均不是终态取消，不把任务置为 CANCELLED）。
         """
         _require_admin_write(request, state, what="取消会话")
         rt = deps.get_runtime()
         if payload is None:
-            agent = state.runners.get(session_id)
-            group_handles = _group_run_handles(state, session_id)
-            if agent is None and not group_handles:
-                return {"cancelled": False}
-            if agent is not None:
-                agent.cancel(CancelCause.USER, reason="http cancel")
-            for handle in group_handles:
-                handle.cancel(CancelCause.USER, reason="http cancel")
-            return {"cancelled": True}
+            return {"cancelled": _stop_current(session_id, "http cancel")}
 
         scope = payload.scope
-        reason = (payload.reason or "http cancel").strip()[:200]
-        driver = getattr(state, "driver", None)
-        driver_inflight = False
-        if driver is not None:
-            with contextlib.suppress(Exception):
-                driver_inflight = session_id in driver.inflight
-        agent = state.runners.get(session_id)
-        cancelled = False
-        if agent is not None and (
-            scope in ("turn", "all") or (scope == "driver" and driver_inflight)
-        ):
-            agent.cancel(CancelCause.USER, reason=reason)
-            cancelled = True
-        if (scope in ("turn", "all") or (scope == "driver" and driver_inflight)) and not cancelled:
-            # 群聊派发中：取消当前在途的参与者调用（全部）。
-            group_handles = _group_run_handles(state, session_id)
-            if group_handles:
-                for handle in group_handles:
-                    handle.cancel(CancelCause.USER, reason=reason)
-                cancelled = True
-
+        reason = (payload.reason or "http cancel").strip()[:200] or "http cancel"
+        driver = state.driver
+        driver_inflight = driver is not None and session_id in driver.inflight
         approvals_rejected = 0
-        if scope in ("driver", "all"):
-            for item in list(state.broker.pending(session_id)):
-                if await state.broker.reject_for_session(
-                    session_id, item.tool_call_id, note="cancelled by user"
-                ):
-                    approvals_rejected += 1
-
-        goal_paused = False
-        goal_payload: dict[str, Any] | None = None
-        if scope in ("driver", "all") and not driver_inflight:
-            # 没有在途后台轮次：直接把 active 目标暂停，阻止下一轮被驱动起来。
-            # 若此刻恰好有轮次在飞（上面刚取消），暂停由驱动按用户取消规则落盘，
-            # 这里不并发改同一个目标（避免两次 PAUSE 的 CAS 冲突）。
-            with contextlib.suppress(HTTPException):
-                log, _agent = await _shared_log(session_id)
-                current = fold_goal(log.events)
-                if current is not None and current.phase is GoalPhase.ACTIVE:
-                    service = SessionGoalService(log, clock=rt.clock)
-                    try:
-                        updated = service.apply(
-                            GoalAction.PAUSE,
-                            revision=current.revision,
-                            author=GoalOrigin.USER,
-                            turn=log.last_turn(),
-                            step=0,
-                        )
-                        await log.flush(durable=True)
-                        goal_paused = (
-                            str(updated.phase) == "paused" if updated is not None else False
-                        )
-                        goal_payload = (
-                            updated.model_dump(mode="json") if updated is not None else None
-                        )
-                    except GoalError:
-                        latest = fold_goal(log.events)
-                        goal_paused = latest is not None and latest.phase is GoalPhase.PAUSED
-                        goal_payload = (
-                            latest.model_dump(mode="json") if latest is not None else None
-                        )
-                elif current is not None:
-                    goal_payload = current.model_dump(mode="json")
-        task_paused = False
-        if scope in ("driver", "all"):
-            # FIX-02：正式任务为唯一权威。是否暂停正式任务只由取消入口的显式
-            # scope（driver/all）决定，不能交给轮次按 cancel_cause=user 猜——
-            # scope=turn 只停当前轮次，不得把正式任务改为 PAUSED。
-            # 有在途轮次时同样在此落 paused（轮次被取消后不再改写业务状态）。
-            unified = bound_task_for_session(rt.unified_tasks, session_id)
-            if unified is not None and str(unified.status.value) in ("active", "blocked"):
+        task_paused = goal_paused = driver_stopped = False
+        goal = None
+        if scope == "turn":
+            cancelled = _stop_current(session_id, reason)
+        else:
+            stop = (
+                driver.request_user_stop(session_id, reason) if driver else contextlib.nullcontext()
+            )
+            with stop as hit:
+                target = hit.target if hit else None
+                signalled = bool(hit and hit.signalled)
+                cancelled = signalled
+                if scope == "all":
+                    cancelled = _stop_current(session_id, reason, driver_signalled=signalled)
+                # 在任何等待之前锁定本轮审批。全停才有权拒绝会话的其他审批。
+                broker = state.broker
+                ids = (
+                    broker.stop_driver_waiters(session_id, state.runners[session_id].cancel_token)
+                    if signalled
+                    else ()
+                )
+                if scope == "all":
+                    ids = tuple(item.id for item in broker.pending(session_id))
                 try:
-                    rt.unified_tasks.pause(unified.id, actor=TaskActor.USER, reason=reason)
-                    task_paused = True
-                except TaskManagementError:
-                    latest = rt.unified_tasks.get(unified.id)
-                    task_paused = latest is not None and latest.status.value == "paused"
+                    try:
+                        task_paused, goal_paused, goal = await _pause_for_stop(
+                            rt, session_id, reason, target, signalled
+                        )
+                    finally:
+                        # 各记录独立裁决；单条持久化失败不吞掉其余等待者的停止。
+                        decisions = await asyncio.gather(
+                            *(
+                                broker.resolve(
+                                    approval_id,
+                                    approved=False,
+                                    actor="user",
+                                    note="cancelled by user",
+                                )
+                                for approval_id in ids
+                            ),
+                            return_exceptions=True,
+                        )
+                        for decision in decisions:
+                            if isinstance(decision, BaseException):
+                                raise decision
+                            approvals_rejected += int(decision is True)
+                except (OSError, SessionError, TaskManagementError) as exc:
+                    raise HTTPException(
+                        503, detail="停止请求可能部分生效，请重新核对任务和审批状态"
+                    ) from exc
+                driver_stopped = signalled or (target is not None and (task_paused or goal_paused))
         if goal_paused or task_paused or cancelled or approvals_rejected:
             emit_product_event(
                 state,
@@ -477,21 +471,17 @@ def register_task_routes(
                     "session_id": session_id,
                     "reason": f"cancel_{scope}",
                     "message": "任务已暂停"
-                    if task_paused
-                    else (
-                        "任务已取消"
-                        if goal_paused
-                        else ("当前轮次已停止" if cancelled else "已拒绝待审批请求")
-                    ),
+                    if task_paused or goal_paused
+                    else ("已发送停止请求" if cancelled else "已拒绝待审批请求"),
                 },
             )
         return {
             "cancelled": cancelled,
             "scope": scope,
             "driver_inflight": driver_inflight,
-            "driver_stopped": bool(driver_inflight and cancelled),
+            "driver_stopped": driver_stopped,
             "goal_paused": goal_paused,
-            "goal": goal_payload,
+            "goal": goal.model_dump(mode="json") if goal is not None else None,
             "task_paused": task_paused,
             "approvals_rejected": approvals_rejected,
         }
@@ -520,8 +510,8 @@ def register_task_routes(
                         bucket.append(sid)
         return index
 
-    async def _open_recent_logs(rt: Any) -> tuple[dict[str, Any], bool]:
-        metas = await rt.list_sessions()
+    async def _open_recent_logs(rt: Any, request: Request) -> tuple[dict[str, Any], bool, int]:
+        metas = [m for m in await rt.list_sessions() if session_visible(request, m.session_id)]
         truncated = len(metas) > _MAX_TASK_SCAN
         if truncated:
             metas = metas[:_MAX_TASK_SCAN]
@@ -531,10 +521,24 @@ def register_task_routes(
                 logs[meta.session_id] = await rt.open_session(meta.session_id)
             except Exception:
                 continue
-        return logs, truncated
+        return logs, truncated, len(metas) - len(logs)
+
+    async def _include_primary(
+        rt: Any, request: Request, logs: dict[str, Any], primary: str
+    ) -> None:
+        if primary not in logs:
+            require_session(request, primary)
+            try:
+                logs[primary] = await rt.open_session(primary)
+            except FileNotFoundError:
+                raise HTTPException(404, detail="会话不存在或未授权") from None
+            except (OSError, SessionError, ValueError):
+                # 日志校验异常可含其他任务的输入片段，不沿用旧会话接口的原文错误。
+                raise HTTPException(503, detail="主会话记录暂时不可读，请稍后重试") from None
 
     @router.get("/task-views")
     async def list_tasks(
+        request: Request,
         status: str | None = Query(default=None),
         goal_id: str | None = Query(default=None),
         limit: int = Query(default=50, ge=1, le=200),
@@ -543,21 +547,20 @@ def register_task_routes(
         """跨会话任务聚合列表：每个 UnifiedTask 一条，旧 Goal-only 会话只读兼容投影。
 
         事实来源是 `UnifiedTask` list；会话只用于补齐兼容字段与关联子会话。有界扫描最多
-        打开 `_MAX_TASK_SCAN` 个会话，超出时 `truncated=true`。结果按 `updated_at` 倒序。
+        扫描 `_MAX_TASK_SCAN` 个会话，超出时 `truncated=true`。仅按页补读窗外主会话。
         """
         rt = deps.get_runtime()
-        offset = parse_offset_cursor(cursor)
+        parse_offset_cursor(cursor)
         unified_values = {str(item) for item in UnifiedTaskStatus}
         driver_values = {str(item) for item in TaskStatus}
         if status is not None and status not in unified_values | driver_values:
             valid = ", ".join(sorted(unified_values | driver_values))
             raise error_bad_request("INVALID_STATUS", f"未知任务状态 {status!r}；可选：{valid}")
-        tasks = rt.unified_tasks.list_tasks()
-        logs, truncated = await _open_recent_logs(rt)
+        tasks = [task for task in rt.unified_tasks.list_tasks() if task_visible(request, task)]
+        logs, truncated, errors = await _open_recent_logs(rt, request)
         task_sessions = _index_task_sessions(logs, tasks)
 
         items: list[dict[str, Any]] = []
-        errors = 0
         bound_sessions: set[str] = set()
         # 正式任务：一任务一条；无主会话的合法任务也照常展示。
         for task in tasks:
@@ -608,9 +611,28 @@ def register_task_routes(
             key=lambda item: (str(item.get("updated_at") or ""), item["task_id"]), reverse=True
         )
         total = len(items)
-        # 切片复用共享函数；total / next_cursor 仍按本端点既有口径自算。
-        page, _ = page_slice(items, limit=limit, cursor=cursor)
-        next_cursor = str(offset + limit) if offset + limit < total else None
+        page, next_cursor = page_slice(items, limit=limit, cursor=cursor)
+        if truncated:
+            # 先按任务自身的状态、更新时间分页，再按页补充会话轮次；与单读保持一致。
+            by_id = {task.id: task for task in tasks}
+            outside = {
+                row["primary_session_id"] for row in page if row["source"] == "unified"
+            } - logs.keys()
+            for sid in sorted(s for s in outside if s):
+                try:
+                    await _include_primary(rt, request, logs, sid)
+                except Exception:
+                    errors += 1
+            for index, row in enumerate(page):
+                sid = row["primary_session_id"]
+                if row["source"] == "unified" and sid in outside and sid in logs:
+                    page[index] = serialize_unified_task_view(
+                        by_id[row["task_id"]],
+                        rt,
+                        state,
+                        session_ids=row["session_ids"],
+                        log=logs[sid],
+                    )
         return {
             "items": page,
             "total": total,
@@ -621,36 +643,79 @@ def register_task_routes(
         }
 
     @router.get("/task-views/{identifier}")
-    async def get_task(identifier: str) -> dict[str, Any]:
+    async def get_task(identifier: str, request: Request) -> dict[str, Any]:
         """按 task_id 读取单条任务视图；兼容旧调用方传 session_id 或 `goal:<session_id>`。"""
         rt = deps.get_runtime()
         service = rt.unified_tasks
         task = service.get(identifier)
+        direct = task is not None
         log: Any | None = None
         if task is None and identifier.startswith("goal:"):
+            require_session(request, identifier[5:])
             log = await deps.open_session(rt, identifier[5:])
             item = serialize_legacy_goal_view(rt, state, log)
         else:
             if task is None:
+                require_session(request, identifier)
                 task = service.find_for_session(identifier)
             if task is not None:
-                logs, _ = await _open_recent_logs(rt)
+                if not task_visible(request, task):
+                    raise HTTPException(404, detail="任务不存在或未授权")
+                tid, primary, workspace = (
+                    task.id,
+                    task.links.primary_session_id,
+                    task.links.workspace,
+                )
+
+                def checked_task() -> Any:
+                    current = service.get(tid)
+                    if (
+                        not request.state.ua_live()
+                        or current is None
+                        or not task_visible(request, current)
+                        or current.links.primary_session_id != primary
+                        or current.links.workspace != workspace
+                    ):
+                        raise HTTPException(404, detail="任务不存在或未授权")
+                    if primary:
+                        require_session(request, primary)
+                    return current
+
+                logs, truncated, _ = await _open_recent_logs(rt, request)
+                if truncated and primary:
+                    await _include_primary(rt, request, logs, primary)
+                task = checked_task()
+                log = logs.get(primary) if primary else None
+                trace = None
+                if direct and primary and log is not None:
+                    # 只补当前任务的主会话。没有可核对的项目根时，仍可显示轮次和工具结果。
+                    root = None
+                    if workspace:
+                        with contextlib.suppress(HTTPException, OSError, ValueError):
+                            bound = bound_workspace_root(rt, log)
+                            if str(bound) == workspace:
+                                root = bound
+                    trace = await asyncio.to_thread(
+                        serialize_execution_trace, tid, primary, log, rt.change_journal, root
+                    )
+                    task = checked_task()
                 linked = [
                     sid
                     for sid in _index_task_sessions(logs, [task]).get(task.id, [])
-                    if sid in logs or sid == task.links.primary_session_id
+                    if session_visible(request, sid) and (sid in logs or sid == primary)
                 ]
-                primary = task.links.primary_session_id
-                log = logs.get(primary) if primary else None
                 item = serialize_unified_task_view(task, rt, state, session_ids=linked, log=log)
+                if trace is not None:
+                    item["execution_trace"] = trace
             else:
                 log = await deps.open_session(rt, identifier)
                 item = serialize_legacy_goal_view(rt, state, log)
-        item["recovery"] = recovery_view(log, rt) if log is not None else None
+        # 恢复建议针对会话当前 Goal，不能用来恢复同一会话的另一条正式任务。
+        item["recovery"] = recovery_view(log, rt) if log is not None and task is None else None
         return item
 
     @router.get("/sessions/{session_id}/subagents")
-    async def list_subagents(session_id: str) -> dict[str, Any]:
+    async def list_subagents(session_id: str, request: Request) -> dict[str, Any]:
         """子代理列表：子会话通过 `meta.parent_session` 挂在父会话下（既有事实）。"""
         rt = deps.get_runtime()
         parent_log = await deps.open_session(rt, session_id)
@@ -658,7 +723,7 @@ def register_task_routes(
         metas = await rt.list_sessions()
         items: list[dict[str, Any]] = []
         for meta in metas:
-            if meta.parent_session != session_id:
+            if meta.parent_session != session_id or not session_visible(request, meta.session_id):
                 continue
             try:
                 log = await rt.open_session(meta.session_id)
@@ -777,53 +842,7 @@ def register_task_routes(
             headers={"Cache-Control": "no-store", "X-Accel-Buffering": "no"},
         )
 
-    # —— 附件上传（全格式：文本/文档/图片；落盘到工作区，agent 用 read_file 按需读取） ——
-
-    @router.post("/sessions/{session_id}/attachments", status_code=201)
-    async def upload_attachment(
-        session_id: str, payload: AttachmentUpload, request: Request
-    ) -> dict[str, Any]:
-        require_loopback(request, what="上传附件")
-        rt = deps.get_runtime()
-        await deps.open_session(rt, session_id)
-        store = _chat_attachment_store(rt)
-        try:
-            raw = base64.b64decode(payload.data_base64, validate=True)
-        except Exception as exc:
-            raise error_bad_request(
-                "ATTACHMENT_INVALID_BASE64", "附件内容不是合法的 base64"
-            ) from exc
-        try:
-            stored = await asyncio.to_thread(
-                store.save, raw, payload.name or "attachment", payload.mime
-            )
-        except Exception as exc:
-            # AttachmentError.message 已带"支持格式/上限"等可操作提示，原样回给前端。
-            raise error_bad_request(
-                "ATTACHMENT_REJECTED", str(getattr(exc, "message", None) or exc)
-            ) from exc
-        # 图片在发送时走多模态链路（SendMessage.attachments → ImageBlock）。
-        return _attachment_view(session_id, stored, multimodal_send=stored.category == "image")
-
-    @router.get("/sessions/{session_id}/attachments/{attachment_id}")
-    async def get_attachment(session_id: str, attachment_id: str) -> Response:
-        if not _ATTACHMENT_ID_RE.match(attachment_id):
-            raise error_bad_request("INVALID_ATTACHMENT_ID", "附件标识格式不合法")
-        rt = deps.get_runtime()
-        await deps.open_session(rt, session_id)
-        store = _chat_attachment_store(rt)
-        # 哈希命名 + 白名单扩展名：找到唯一匹配的主文件，绝不按调用方给的路径拼。
-        matches = list(store.root.glob(f"{attachment_id}.*"))
-        if len(matches) != 1 or not matches[0].is_file():
-            raise HTTPException(status_code=404, detail="attachment not found")
-        target = matches[0].resolve()
-        if target.parent != store.root:
-            raise HTTPException(status_code=404, detail="attachment not found")
-        from universal_agent.attachment.store import classify
-
-        kind = classify(target.name, None)
-        media_type = kind.mime if kind else "application/octet-stream"
-        return Response(content=target.read_bytes(), media_type=media_type)
+    register_attachment_routes(router, deps)
 
     # 合并适配：后端 main 已提供 /tasks 系列（统一任务接口），剔除重复路由。
     if exclude_prefixes:

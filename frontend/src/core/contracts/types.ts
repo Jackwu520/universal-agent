@@ -14,6 +14,21 @@ export type JsonValue =
   | JsonValue[]
   | { [key: string]: JsonValue }
 
+export interface LoginDevice {
+  id: string
+  name: string
+  issued_at: string
+  expires_at: string
+  revoked_at: string | null
+}
+
+export interface OwnerSession {
+  owner_id: string
+  device: LoginDevice
+  /** 逐请求由服务端派生；缺键时不展示本机设备管理。 */
+  capabilities?: { device_management?: boolean }
+}
+
 export interface Usage {
   input_tokens: number
   output_tokens: number
@@ -133,6 +148,7 @@ export type BackendTaskStatus =
 export interface TaskActions {
   pause: boolean
   resume: boolean
+  extend_rounds?: boolean
   clear: boolean
   cancel_turn: boolean
   cancel_driver: boolean
@@ -426,6 +442,26 @@ export interface ApprovalRequest {
   task_id?: string | null
   /** 群聊聚合审批：这条待审批出自哪位参与者的输出子会话（统一审批卡据此标注来源）。 */
   output_session?: string | null
+  /** 现代记录按 id + version 决定。仅普通记录保留 approval_id 旧工具调用号别名。 */
+  version?: number
+  status?: ApprovalStatus
+  server_now?: string
+  resolved_at?: string | null
+  source_member?: string | null
+  schedule_trigger_id?: string | null
+  execution_root?: string | null
+  /** 由接收端以请求发起时间和服务端剩余时间换算，非服务端权限依据。 */
+  localDeadline?: number
+}
+
+export type ApprovalStatus = 'pending' | 'approved' | 'rejected' | 'expired' | 'cancelled' | 'consumed'
+
+export interface ApprovalRecordView extends ApprovalRequest {
+  id: string
+  version: number
+  status: ApprovalStatus
+  session_id: string
+  server_now: string
 }
 
 /** `ask_user` 问题的一个可选项（label 必填；description 为补充说明）。 */
@@ -670,6 +706,7 @@ export interface DriftPayload {
 export interface NoticePayload {
   text: string
   source?: string
+  task_id?: string | null
   /** 发起该提醒的会话 id（工具创建时有）；仅用于关联展示，前端不据此调度。 */
   session_id?: string | null
   /** 提醒类通知（ReminderNotice）的附加字段：只给展示用，前端不据此调度。 */
@@ -959,7 +996,8 @@ export interface TaskAggregateItem {
   goal_id: string | null
   objective: string | null
   phase: GoalPhase | null
-  task_status: BackendTaskStatus
+  /** 正式任务未对应旧 Goal 相位时，聚合接口历来允许 unknown，不是新增 Goal 状态。 */
+  task_status: BackendTaskStatus | 'unknown'
   drivable: boolean
   reason: string | null
   round_no: number | null
@@ -987,11 +1025,89 @@ export interface TaskAggregateItem {
   readonly?: boolean
 }
 
+/** `/tasks/{id}/history` 的展示字段。原始 detail 与 reason 可能包含工具参数。 */
+export interface TaskHistoryEntry {
+  at: string
+  action: string
+  actor: string
+}
+
+/** /settings/effective 的脱敏任务子集。缺项目断言能力的旧服务不可提交。 */
+export interface TaskPolicy {
+  available: boolean
+  project_task_binding?: boolean
+  project_round_budget?: boolean
+  project_operation_modes?: boolean
+  effective_permission_mode?: PermissionMode | 'deny'
+  background_execution_policy?: 'disabled' | 'confirm-required' | 'unattended-allowed'
+  full_auto_no_ask?: boolean
+  background_max_steps?: number
+}
+
+export type TaskOperationMode = 'read_only' | 'limited_edit' | 'controlled_execution'
+
+export interface TaskRoundBudget {
+  limit: number
+  used: number
+}
+
+/** POST /tasks 项目表单的最小载荷；不接受授权标识或自主执行配置。 */
+export interface ProjectTaskInput {
+  task_id: string
+  session_id: string
+  workspace_root: string
+  round_limit: number
+  operation_mode: TaskOperationMode
+  name: string
+  objective: string
+  conditions: AcceptanceCondition[]
+  deliverables: string[]
+}
+
+export interface ProjectTaskReceipt {
+  id: string
+  name: string
+  source: string
+  links: { primary_session_id: string | null; workspace: string }
+  round_budget: TaskRoundBudget
+  operation_mode: TaskOperationMode
+  brief: NonNullable<TaskViewRecord['brief']>
+}
+
+/** 主会话中的只读执行记录；序号是日志位置，不代表任务步骤或完成进度。 */
+export interface TaskTraceCall {
+  step: number
+  call_seq: number
+  result_seq: number | null
+  tool: 'write_file' | 'edit_file' | 'propose_patch' | 'apply_change' | 'revert_change'
+    | 'read_file' | 'list_dir' | 'glob' | 'grep' | 'shell' | 'other'
+  outcome: 'success' | 'failed' | 'not_executed' | 'partial' | 'unknown' | 'unmatched'
+  change_id: string | null
+}
+
+export interface TaskTraceTurn {
+  turn: number
+  end_reason: 'completed' | 'blocked' | 'error' | 'aborted' | 'max_tokens' | 'interrupted' | 'forked' | null
+  tools: TaskTraceCall[]
+}
+
+export interface TaskExecutionTrace {
+  task_id: string
+  session_id: string
+  truncated: boolean
+  turns: TaskTraceTurn[]
+}
+
 /**
  * `/task-views` 的任务中心记录：task_id 是唯一业务身份，四态来自 UnifiedTask。
  * `session_id` 等旧字段保留作兼容投影，不参与任务裁决。
  */
 export interface TaskViewRecord extends TaskAggregateItem {
+  /** 与会话轮次、旧 Goal.max_rounds 和自主配置无关。 */
+  round_budget?: TaskRoundBudget
+  operation_mode?: TaskOperationMode
+  /** 仅按正式任务 ID 单读且主会话日志可读时提供。 */
+  execution_trace?: TaskExecutionTrace
   task_id: string
   source: 'unified' | 'legacy_goal'
   primary_session_id: string | null
@@ -1013,13 +1129,7 @@ export interface TaskViewRecord extends TaskAggregateItem {
     requirements: string[]
     constraints: string[]
     deliverables: string[]
-    acceptance: Array<{
-      kind: string
-      path: string
-      value: string | null
-      command?: string | null
-      timeout_s?: number | null
-    }>
+    acceptance: AcceptanceCondition[]
   }
   /** FIX-05：待确认的任务要求变更提案（后端已脱敏，不含 confirm_token/hash）。 */
   brief_change_proposal?: {
@@ -1070,6 +1180,7 @@ export interface CancelResult {
   driver_inflight?: boolean
   driver_stopped?: boolean
   goal_paused?: boolean
+  task_paused?: boolean
   goal?: Goal | null
   approvals_rejected?: number
 }
@@ -1165,6 +1276,20 @@ export interface AttachmentUploadResult extends AttachmentRef {
   url: string
   multimodal_send: boolean
   note?: string
+}
+
+/** 统一通知服务的站内记录；已读与送达、审批结果相互独立。 */
+export interface InboxNotification {
+  id: string
+  source: string
+  type: string
+  title: string
+  body: string
+  created_at: string
+  session_id?: string | null
+  task_id?: string | null
+  approval_id?: string | null
+  feedback: { read: boolean; read_at?: string | null }
 }
 
 // —— 通知历史（进程内有界缓冲，`persistent: false`） ——
@@ -1440,6 +1565,13 @@ export interface ScheduleView {
   timezone?: string
   next_fire_at?: string | null
   last_fired_at?: string | null
+  last_skipped_at?: string | null
+  missed_policy?: string
+  missed_grace_seconds?: number
+  catch_up_limit?: number
+  last_trigger?: TriggerView | null
+  execution_bound?: boolean
+  history_unavailable?: boolean
   fire_count?: number
   version?: number
   timing?: Record<string, unknown>
@@ -1454,6 +1586,13 @@ export interface TriggerView {
   origin?: string
   schedule_id?: string | null
   schedule_kind?: string | null
+  schedule_version?: number | null
+  delivery?: string | null
+  delivery_session_id?: string | null
+  claimed_at?: string | null
+  processed_at?: string | null
+  missed_count?: number
+  missed_count_lower_bound?: boolean
   rule_id?: string | null
   event_type?: string | null
   subject?: string | null
@@ -1663,4 +1802,35 @@ export interface CustomAgentInput {
   command: string
   description?: string
   protocol?: 'pty' | 'stream-json' | 'json'
+}
+
+
+/** Local packages run in separate environments; implementations are not bundled with the host. */
+export interface LocalPlugin {
+  id: string
+  name: string
+  version?: string
+  description?: string
+  source?: string
+  data_dir?: string
+  server_name: string
+  panel?: string | null
+  panel_tools?: string[]
+  error?: string
+  runtime?: {
+    enabled: boolean
+    state_label?: string
+    last_error?: string | null
+    reason?: string
+    ok?: boolean
+  } | null
+}
+
+export interface LocalPluginPreview {
+  id: string
+  name: string
+  version: string
+  description: string
+  source: string
+  warning: string
 }

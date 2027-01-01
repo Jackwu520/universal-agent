@@ -1,4 +1,7 @@
-import { useState, useEffect, useId } from 'react'
+import { useState, useEffect, useId, useRef, useCallback, useLayoutEffect } from 'react'
+import { createPortal } from 'react-dom'
+import { confirmRemove } from '../../shared/confirm'
+import { useClickOutside, useEscape } from '../../shared/useDismiss'
 import { Robot } from '../../avatar/Robot'
 import { Icon } from '../../shared/Icon'
 import { api, errorText } from '../../core/api/client'
@@ -28,6 +31,7 @@ interface Props {
   agents: AgentCard[]
   sessions: SessionMeta[]
   onSelect: (id:string)=>void
+  onRemove: (id:string)=>void
   onNew: (team?: Team, edit?: boolean)=>void
   onManage: ()=>void
   onToggle: ()=>void
@@ -35,7 +39,54 @@ interface Props {
   monitoring: boolean
 }
 
-export function TeamHome({agents,sessions,onSelect,onNew,onManage,onToggle,onExpand,monitoring}:Props) {
+export function TeamHome({agents,sessions,onSelect,onRemove,onNew,onManage,onToggle,onExpand,monitoring}:Props) {
+  const [recentMenu, setRecentMenu] = useState<{ sessionId: string; x: number; y: number } | null>(null)
+  const recentMenuRef = useRef<HTMLDivElement | null>(null)
+  const recentTriggerRef = useRef<HTMLButtonElement | null>(null)
+  const recentMenuId = useId()
+  const recentSession = sessions.slice(0, 8).find(s => s.session_id === recentMenu?.sessionId)
+  const menuOpen = Boolean(recentMenu && recentSession)
+  const closeRecentMenu = useCallback(() => setRecentMenu(null), [])
+  const escapeRecentMenu = useCallback(() => {
+    closeRecentMenu()
+    recentTriggerRef.current?.focus({ preventScroll: true })
+  }, [closeRecentMenu])
+
+  useClickOutside(recentMenuRef, menuOpen, closeRecentMenu, {
+    target: 'window', event: 'pointerdown', capture: true,
+  })
+  useEscape(menuOpen, escapeRecentMenu)
+  useLayoutEffect(() => {
+    if (!recentMenu) return
+    if (!recentSession) {
+      closeRecentMenu()
+      return
+    }
+    const node = recentMenuRef.current
+    if (!node) return
+    // 按实际尺寸收进视口；Portal 不受工作台 overflow/container-type 裁切。
+    const { width, height } = node.getBoundingClientRect()
+    const x = Math.max(8, Math.min(recentMenu.x, window.innerWidth - width - 8))
+    const y = Math.max(8, Math.min(recentMenu.y, window.innerHeight - height - 8))
+    if (x !== recentMenu.x || y !== recentMenu.y) {
+      setRecentMenu({ ...recentMenu, x, y })
+    }
+  }, [recentMenu, recentSession, closeRecentMenu])
+  useEffect(() => {
+    if (!menuOpen) return
+    const onScroll = (event: Event) => {
+      if (event.target instanceof Node && recentMenuRef.current?.contains(event.target)) return
+      closeRecentMenu()
+    }
+    window.addEventListener('blur', closeRecentMenu)
+    window.addEventListener('resize', closeRecentMenu)
+    window.addEventListener('scroll', onScroll, true)
+    return () => {
+      window.removeEventListener('blur', closeRecentMenu)
+      window.removeEventListener('resize', closeRecentMenu)
+      window.removeEventListener('scroll', onScroll, true)
+    }
+  }, [menuOpen, closeRecentMenu])
   const builtin = {agent_id:'builtin:amo',name:'阿墨',role:'host' as const}
   const extra = agents.map(a=>({agent_id:'cli:'+a.id,name:a.name,role:'member' as const}))
   const options = [
@@ -88,9 +139,77 @@ export function TeamHome({agents,sessions,onSelect,onNew,onManage,onToggle,onExp
       {notice && <p role="status">{notice}</p>}
       <h2>最近协作</h2>
       {sessions.length===0&&<small>创建群聊后，可以在这里继续协作。</small>}
-      {sessions.slice(0,8).map(s=><button className="ut-recent" key={s.session_id} onClick={()=>onSelect(s.session_id)}>
+      {sessions.slice(0,8).map(s=><button
+        type="button"
+        className="ut-recent"
+        key={s.session_id}
+        aria-haspopup="menu"
+        aria-expanded={menuOpen && recentMenu?.sessionId === s.session_id}
+        aria-controls={menuOpen && recentMenu?.sessionId === s.session_id ? recentMenuId : undefined}
+        onClick={() => {
+          closeRecentMenu()
+          onSelect(s.session_id)
+        }}
+        onContextMenu={event => {
+          event.preventDefault()
+          event.stopPropagation()
+          recentTriggerRef.current = event.currentTarget
+          const rect = event.currentTarget.getBoundingClientRect()
+          const keyboard = event.clientX === 0 && event.clientY === 0
+          setRecentMenu({
+            sessionId: s.session_id,
+            x: keyboard ? rect.left : event.clientX,
+            y: keyboard ? rect.bottom : event.clientY,
+          })
+        }}
+      >
         <Icon name="users"/>{s.title||'群聊'}<small>{s.cwd}</small><Icon name="chevronRight"/></button>)}
     </div>
+    {recentMenu && recentSession && createPortal(
+      <div
+        ref={recentMenuRef}
+        id={recentMenuId}
+        className="ut-recent-menu"
+        role="menu"
+        aria-label={`${recentSession.title || '群聊'} 协作操作`}
+        style={{ left: recentMenu.x, top: recentMenu.y }}
+        onClick={event => event.stopPropagation()}
+        onContextMenu={event => {
+          event.preventDefault()
+          event.stopPropagation()
+        }}
+      >
+        <button
+          type="button"
+          className="ut-recent-menu__item"
+          role="menuitem"
+          autoFocus
+          onClick={() => {
+            closeRecentMenu()
+            onSelect(recentSession.session_id)
+          }}
+        >
+          <Icon name="chevronRight" size={14}/><span>打开协作</span>
+        </button>
+        <button
+          type="button"
+          className="ut-recent-menu__item ut-recent-menu__item--danger"
+          role="menuitem"
+          onClick={() => {
+            closeRecentMenu()
+            confirmRemove(
+              recentSession.title || '群聊',
+              '会话会移入 _trash 目录，可手动恢复。',
+              () => onRemove(recentSession.session_id),
+              { kind: '会话' },
+            )
+          }}
+        >
+          <Icon name="trash" size={14}/><span>移除协作</span>
+        </button>
+      </div>,
+      document.body,
+    )}
   </section>
 }
 

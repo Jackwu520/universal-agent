@@ -21,6 +21,7 @@ import contextlib
 import hashlib
 import shlex
 from pathlib import Path
+from typing import Unpack
 
 from universal_agent.kernel.cancel import CancelToken
 from universal_agent.kernel.errors import (
@@ -28,6 +29,7 @@ from universal_agent.kernel.errors import (
     ErrorCode,
 )
 from universal_agent.kernel.fs import (
+    CommitChecks,
     commit_atomic_write,
     discard_prepared_write,
     prepare_atomic_write,
@@ -84,6 +86,7 @@ async def atomic_write_bytes_async(
     *,
     expected_sha256: str | None = None,
     expect_absent: bool = False,
+    **checks: Unpack[CommitChecks],
 ) -> None:
     """取消安全的两阶段原子写：线程里只做"准备 tmp"，替换提交在事件循环同步完成。
 
@@ -110,7 +113,7 @@ async def atomic_write_bytes_async(
         raise
     try:
         commit_atomic_write(
-            tmp, target, expected_sha256=expected_sha256, expect_absent=expect_absent
+            tmp, target, expected_sha256=expected_sha256, expect_absent=expect_absent, **checks
         )
     except BaseException:
         with contextlib.suppress(BaseException):
@@ -300,6 +303,7 @@ class LocalExecution:
         *,
         expected_sha256: str | None = None,
         expect_absent: bool = False,
+        **checks: Unpack[CommitChecks],
     ) -> int:
         """原子写入文本（07-02）。
 
@@ -311,7 +315,7 @@ class LocalExecution:
         target = self._workspace.resolve(path)
         data = text.encode("utf-8")
         await atomic_write_bytes_async(
-            target, data, expected_sha256=expected_sha256, expect_absent=expect_absent
+            target, data, expected_sha256=expected_sha256, expect_absent=expect_absent, **checks
         )
         return len(data)
 

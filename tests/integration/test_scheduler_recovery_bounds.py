@@ -6,6 +6,8 @@
 
 from __future__ import annotations
 
+import asyncio
+import json
 import time
 from datetime import UTC, datetime, timedelta
 from pathlib import Path
@@ -15,11 +17,14 @@ import pytest
 
 from universal_agent.kernel.bus import TypedEventBus
 from universal_agent.kernel.clock import FrozenClock
+from universal_agent.scheduler import store as store_module
 from universal_agent.scheduler.contracts import (
     MissedPolicy,
     ScheduleKind,
+    ScheduleStatus,
     ScheduleTiming,
     ScheduleType,
+    TriggerRecord,
     TriggerStatus,
 )
 from universal_agent.scheduler.engine import UnifiedScheduler
@@ -217,3 +222,277 @@ async def test_long_offline_fixed_interval_recovers_in_constant_time(tmp_path: P
     assert catchup_sched is not None
     assert catchup_sched.next_fire_at == last_due + timedelta(seconds=1)
     assert catchup_sched.fire_count == 3
+
+
+async def test_prompt_claim_survives_cancel_restart_and_retention(tmp_path: Path) -> None:
+    clock = FrozenClock(start=START)
+    paths = _paths(tmp_path)
+    deliveries: list[str] = []
+
+    async def consumer(item: TriggerRecord) -> TriggerStatus:
+        disk = SchedulerStore(*paths, clock=clock).get_trigger(item.id)
+        assert disk == item and item.claimed_at is not None
+        deliveries.append(item.id)
+        if len(deliveries) == 1:
+            raise asyncio.CancelledError
+        return TriggerStatus.PROCESSED
+
+    def rebuild() -> UnifiedScheduler:
+        return UnifiedScheduler(
+            SchedulerStore(*paths, clock=clock, max_history=1, max_pending_per_schedule=1),
+            TypedEventBus(),
+            clock=clock,
+            consumers={ScheduleKind.SCHEDULE: consumer},
+        )
+
+    first = rebuild()
+    plan = first.create_schedule(kind=ScheduleKind.SCHEDULE, timing=_fixed(START, 60))
+    with pytest.raises(asyncio.CancelledError):
+        await first.tick()
+    second = rebuild()
+    assert await second.tick() == 0
+    assert len(deliveries) == 1
+    for _ in range(3):
+        clock.advance(60)
+        assert await second.tick() == 1
+    assert len(deliveries) == len(set(deliveries)) == 4
+    second.pause_schedule(plan.id)
+    third = rebuild()
+    assert await third.tick() == 0
+    unknown = third.get_trigger(deliveries[0])
+    assert unknown and unknown.delivery_uncertain and not third.prompt_running(unknown)
+    with pytest.raises(ValueError, match="claim"):
+        third.confirm_trigger(unknown.id)
+    assert len(third.list_triggers()) == 2
+
+
+@pytest.mark.parametrize("phase", ["claim", "after_replace", "receipt"])
+async def test_prompt_write_failure_reloads_durable_truth(
+    tmp_path: Path, monkeypatch: pytest.MonkeyPatch, phase: str
+) -> None:
+    clock = FrozenClock(start=START)
+    paths = _paths(tmp_path)
+    seen: list[str] = []
+
+    async def consume(item: TriggerRecord) -> TriggerStatus:
+        seen.append(item.id)
+        return TriggerStatus.PROCESSED
+
+    store = SchedulerStore(*paths, clock=clock)
+    engine = UnifiedScheduler(store, TypedEventBus(), clock=clock)
+    engine.create_schedule(
+        kind=ScheduleKind.SCHEDULE, timing=ScheduleTiming(type=ScheduleType.ONE_SHOT, run_at=START)
+    )
+    assert await engine.tick() == 1  # no consumer: known unclaimed
+    with pytest.raises(ValueError, match="claim"):
+        engine.confirm_trigger(store.list_triggers()[0].id)
+    engine.register_consumer(ScheduleKind.SCHEDULE, consume)
+    write = store_module._write_json
+
+    def interrupted(path: Path, data: Any) -> None:
+        if path == paths[1] and (phase != "receipt" or data[0]["status"] == "processed"):
+            if phase == "after_replace":
+                write(path, data)
+            raise OSError("io failure")
+        write(path, data)
+
+    with monkeypatch.context() as patch:
+        patch.setattr(store_module, "_write_json", interrupted)
+        if phase == "receipt":
+            await engine.tick()
+            assert engine.last_error == "prompt receipt: OSError"
+        else:
+            with pytest.raises(OSError, match="io failure"):
+                await engine.tick()
+    (item,) = store.list_triggers()
+    assert item.status is TriggerStatus.PENDING
+    assert item.delivery_uncertain == (phase != "claim")
+    assert len(seen) == int(phase == "receipt")
+    assert await engine.tick() == 0
+    rebuilt = UnifiedScheduler(
+        SchedulerStore(*paths, clock=clock),
+        TypedEventBus(),
+        clock=clock,
+        consumers={ScheduleKind.SCHEDULE: consume},
+    )
+    assert await rebuilt.tick() == 0
+    assert seen == ([] if phase == "after_replace" else [item.id])
+
+
+async def test_legacy_pending_prompt_never_replayed(tmp_path: Path) -> None:
+    clock = FrozenClock(start=START)
+    paths = _paths(tmp_path)
+    engine = UnifiedScheduler(SchedulerStore(*paths, clock=clock), TypedEventBus(), clock=clock)
+    engine.create_schedule(kind=ScheduleKind.SCHEDULE, timing=_fixed(START, 60))
+    await engine.tick()
+    rows = json.loads(paths[1].read_text(encoding="utf-8"))
+    for field in ("claimed_at", "delivery_guarded"):
+        rows[0].pop(field)
+    paths[1].write_text(json.dumps(rows), encoding="utf-8")
+    calls: list[str] = []
+
+    async def consumer(item: TriggerRecord) -> None:
+        calls.append(item.id)
+
+    restarted = UnifiedScheduler(
+        SchedulerStore(*paths, clock=clock),
+        TypedEventBus(),
+        clock=clock,
+        consumers={ScheduleKind.SCHEDULE: consumer},
+    )
+    assert await restarted.tick() == 0
+    assert not calls and restarted.list_triggers()[0].delivery_uncertain
+
+
+async def test_partial_prompt_batch_recovers_watermark_and_stale_advance_is_noop(
+    tmp_path: Path,
+) -> None:
+    clock = FrozenClock(start=START)
+    paths = _paths(tmp_path)
+    store = _CrashAfterStore(
+        *paths, clock=clock, max_pending_per_schedule=1, max_history=1, fail_on_call=4
+    )
+    engine = UnifiedScheduler(store, TypedEventBus(), clock=clock)
+    original = engine.create_schedule(
+        kind=ScheduleKind.SCHEDULE,
+        timing=_fixed(START, 60),
+        missed_policy=MissedPolicy.CATCH_UP,
+        catch_up_limit=5,
+        payload={"max_runs": 4},
+    )
+    clock.advance(600)
+    with pytest.raises(RuntimeError, match="simulated crash"):
+        await engine.tick()
+    rebuilt = SchedulerStore(*paths, clock=clock, max_pending_per_schedule=1, max_history=1)
+    restarted = UnifiedScheduler(rebuilt, TypedEventBus(), clock=clock)
+    assert await restarted.tick() == 1
+    saved = rebuilt.get_schedule(original.id)
+    assert saved and saved.fire_count == 4 and saved.status is ScheduleStatus.COMPLETED
+    (last,) = rebuilt.list_triggers(status=TriggerStatus.PENDING)
+    assert last.fire_count == 4 and last.id == saved.last_trigger_id
+    assert last.scheduled_for == START + timedelta(minutes=9)
+    assert (
+        rebuilt.advance_schedule(
+            original.id,
+            expected=original,
+            next_fire_at=START,
+            complete=False,
+            fired_count=8,
+            fired_at=START,
+            now=clock.now(),
+        )
+        == saved
+    )
+    assert rebuilt.get_schedule(original.id) == saved
+
+
+async def test_pause_between_materialize_and_advance_preserves_new_version(tmp_path: Path) -> None:
+    clock = FrozenClock(start=START)
+    store = SchedulerStore(*_paths(tmp_path), clock=clock)
+    engine = UnifiedScheduler(
+        store,
+        TypedEventBus(),
+        clock=clock,
+        fault_hook=lambda item: store.pause_schedule(item.schedule_id or "", now=START),
+    )
+    plan = engine.create_schedule(
+        kind=ScheduleKind.SCHEDULE, timing=ScheduleTiming(type=ScheduleType.ONE_SHOT, run_at=START)
+    )
+    assert await engine.tick() == 1
+    paused = store.get_schedule(plan.id)
+    assert paused and paused.version == plan.version + 1 and paused.status is ScheduleStatus.PAUSED
+    assert paused.next_fire_at == START and paused.fire_count == 0
+    assert store.list_triggers()[0].status is TriggerStatus.CANCELLED
+
+
+async def test_batch_pause_prunes_unclaimed_history_on_disk(tmp_path: Path) -> None:
+    clock = FrozenClock(start=START)
+    paths = _paths(tmp_path)
+    engine = UnifiedScheduler(
+        SchedulerStore(*paths, clock=clock, max_history=1), TypedEventBus(), clock=clock
+    )
+    schedule = engine.create_schedule(
+        kind=ScheduleKind.SCHEDULE, timing=_fixed(START, 60), missed_policy=MissedPolicy.CATCH_UP
+    )
+    clock.advance(60)
+    assert await engine.tick() == 2
+    engine.pause_schedule(schedule.id)
+    (remaining,) = SchedulerStore(*paths, clock=clock, max_history=1).list_triggers()
+    assert remaining.fire_count == 2 and remaining.status is TriggerStatus.CANCELLED
+
+
+async def test_cancel_before_first_step_releases_slot_not_claim(tmp_path: Path) -> None:
+    clock = FrozenClock(start=START)
+    engine = UnifiedScheduler(
+        SchedulerStore(*_paths(tmp_path), clock=clock), TypedEventBus(), clock=clock
+    )
+    engine.create_schedule(kind=ScheduleKind.SCHEDULE, timing=_fixed(START, 60))
+    tasks: list[asyncio.Task[None]] = []
+    calls: list[str] = []
+
+    def spawn(coro: Any) -> asyncio.Task[None]:
+        task: asyncio.Task[None] = asyncio.create_task(coro)
+        tasks.append(task)
+        if len(tasks) == 1:
+            task.cancel()
+        return task
+
+    async def consume(item: TriggerRecord) -> None:
+        calls.append(item.id)
+
+    engine.register_consumer(ScheduleKind.SCHEDULE, consume, spawn_prompt=spawn)
+    await engine.tick()
+    with pytest.raises(asyncio.CancelledError):
+        await tasks[0]
+    await asyncio.sleep(0)
+    (old,) = engine.list_triggers()
+    assert old.delivery_uncertain and not engine.prompt_running(old) and not calls
+    assert await engine.tick() == 0
+    clock.advance(60)
+    assert await engine.tick() == 1
+    await tasks[1]
+    assert calls == [engine.list_triggers()[1].id]
+    assert engine.get_trigger(old.id) == old
+
+
+async def test_limit_settlement_retried_without_replay(
+    tmp_path: Path, monkeypatch: pytest.MonkeyPatch
+) -> None:
+    clock = FrozenClock(start=START)
+    paths = _paths(tmp_path)
+    calls: list[str] = []
+
+    async def consume(row: TriggerRecord) -> None:
+        calls.append(row.id)
+
+    def rebuild() -> UnifiedScheduler:
+        return UnifiedScheduler(
+            SchedulerStore(*paths, clock=clock),
+            TypedEventBus(),
+            clock=clock,
+            consumers={ScheduleKind.SCHEDULE: consume},
+        )
+
+    engine = rebuild()
+    plan = engine.create_schedule(
+        kind=ScheduleKind.SCHEDULE, timing=_fixed(START, 60), payload={"max_runs": 1}
+    )
+    write = store_module._write_json
+
+    def interrupt(path: Path, data: Any) -> None:
+        if path == paths[0] and data[0]["status"] == "cancelled":
+            raise OSError("settlement write failed")
+        write(path, data)
+
+    with monkeypatch.context() as patch:
+        patch.setattr(store_module, "_write_json", interrupt)
+        assert await engine.tick() == 1
+    assert engine.last_error == "prompt receipt: OSError"
+    saved = engine.get_schedule(plan.id)
+    assert saved and saved.status is ScheduleStatus.COMPLETED and saved.next_fire_at is None
+    restarted = rebuild()
+    clock.advance(600)
+    assert await restarted.tick() == 0
+    updated = restarted.get_schedule(plan.id)
+    assert updated and updated.status is ScheduleStatus.CANCELLED
+    assert calls == [saved.last_trigger_id]

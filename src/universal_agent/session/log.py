@@ -87,6 +87,7 @@ class SessionLog:
         self._clock = clock
         self._meta = meta
         self._events: list[SessionEvent] = list(events)
+        self._flushed_count = len(self._events)
 
     # —— 创建 / 恢复 ——
 
@@ -196,8 +197,21 @@ class SessionLog:
         self._events.append(event)
         return event
 
+    @property
+    def flushed_count(self) -> int:
+        """已确认的连续前缀长度；不据此推断其余事件一定不在磁盘上。"""
+        return self._flushed_count
+
+    @property
+    def has_unflushed(self) -> bool:
+        """只在原写者确认刷盘后才允许丢弃它；异常/取消不猜测磁盘状态。"""
+        return self.next_seq > self._flushed_count
+
     async def flush(self, *, durable: bool = False) -> None:
+        through = self.next_seq
         await self._store.flush(self._session_id, durable=durable)
+        # 刷盘期间可能又有 append，只确认本次调用前已经存在的前缀。
+        self._flushed_count = max(self._flushed_count, through)
 
     # —— 消息事件 ——
 

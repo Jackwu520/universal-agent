@@ -327,6 +327,9 @@ def build_shell_tools(
     normalized_mode = sandbox_mode.strip().lower() if isinstance(sandbox_mode, str) else ""
 
     def _sandbox_for(ctx: ToolContext) -> bool:
+        if ctx.services.get("scheduled_prompt"):
+            # 人工确认也不能扩大执行环境；不支持进程隔离时让原执行器拒绝。
+            return True
         if normalized_mode == "off":
             return False
         if normalized_mode == "always":
@@ -341,6 +344,7 @@ def build_shell_tools(
         *,
         timeout_s: float,
         cancel: CancelToken | None,
+        scheduled: bool = False,
         hint_builder: Callable[[ExecResult], list[str]] | None = None,
     ) -> ToolOutcome:
         """两种启动方式共用的"等待 → 前台结果 / 转后台"生命周期。
@@ -383,6 +387,14 @@ def build_shell_tools(
                 },
             )
 
+        if scheduled:
+            # 单次审批不授予跨轮后台驻留权，不能留下无人看管的 job。
+            await handle.close()
+            return ToolOutcome(
+                content="定时命令超时，已终止；请核实是否有部分变更。",
+                is_error=True,
+                code=str(ErrorCode.TOOL_BLOCKED),
+            )
         # —— 没结束：转后台。进程仍在跑，输出还在长 ——
         out, err = handle.read()
         if not registry.add(handle):
@@ -449,12 +461,18 @@ def build_shell_tools(
             handle,
             timeout_s=args.timeout_s,
             cancel=ctx.cancel,
+            scheduled=bool(ctx.services.get("scheduled_prompt")),
             hint_builder=lambda r: _syntax_hint(r, args.command, effective),
         )
 
     async def exec_argv(ctx: ToolContext, args: ExecArgvArgs) -> ToolOutcome:
         handle = await execution.start_argv(args.argv, cwd=args.cwd, sandbox=_sandbox_for(ctx))
-        return await _finish(handle, timeout_s=args.timeout_s, cancel=ctx.cancel)
+        return await _finish(
+            handle,
+            timeout_s=args.timeout_s,
+            cancel=ctx.cancel,
+            scheduled=bool(ctx.services.get("scheduled_prompt")),
+        )
 
     async def shell_output(ctx: ToolContext, args: ShellOutputArgs) -> ToolOutcome:
         handle = registry.get(args.job_id)

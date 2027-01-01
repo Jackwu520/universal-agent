@@ -167,6 +167,53 @@ def _day_matches(spec: CronSpec, day: date) -> bool:
     return dom_ok or dow_ok
 
 
+def _first_wall_minute(moment: datetime) -> datetime:
+    """该真实时刻可能覆盖的最早墙钟分钟（跳时可能跨到次日甚至整天）。"""
+    wall = moment.replace(tzinfo=None)
+    if moment.second or moment.microsecond or wall.year == 1:
+        return wall
+    previous = (moment.astimezone(UTC) - timedelta(minutes=1)).astimezone(moment.tzinfo)
+    return min(wall, previous.replace(tzinfo=None) + timedelta(minutes=1))
+
+
+def recent_cron_times(
+    spec: CronSpec, tz_name: str, since: datetime, through: datetime, *, limit: int
+) -> list[datetime]:
+    """在 UTC 闭区间内倒序取最新一批。停机再久也不从旧游标展开全部积压。"""
+    from universal_agent.scheduler.contracts import resolve_local_time, resolve_timezone
+
+    tz = resolve_timezone(tz_name)
+    local = through.astimezone(tz)
+    day = local.date()
+    first_day = _first_wall_minute(since.astimezone(tz)).date()
+    hours = sorted(spec.hours, reverse=True)
+    minutes = sorted(spec.minutes, reverse=True)
+    times: list[datetime] = []
+    while day >= first_day:
+        if day.month in spec.months and _day_matches(spec, day):
+            for hour in hours:
+                for minute in minutes:
+                    # 回拨的第二个 01:05 时，第一次 01:59 也已到期；只按 UTC 裁决。
+                    if (
+                        day == local.date()
+                        and not local.fold
+                        and (hour, minute) > (local.hour, local.minute)
+                    ):
+                        continue
+                    candidate = resolve_local_time(tz_name, day, hour, minute)
+                    if candidate < since:
+                        return times
+                    # 空洞内多个墙钟分钟可映射到同一个真实时刻。
+                    if candidate <= through and (not times or candidate < times[-1]):
+                        times.append(candidate)
+                        if len(times) == limit:
+                            return times
+        if day == first_day:
+            break
+        day -= timedelta(days=1)
+    return times
+
+
 def next_cron_after(
     spec: CronSpec,
     tz_name: str,
@@ -184,9 +231,10 @@ def next_cron_after(
     tz = resolve_timezone(tz_name)
     moment = after.astimezone(UTC)
     local = moment.astimezone(tz)
-    start_date = local.date()
-    start_hour = local.hour
-    start_minute = local.minute
+    wall = _first_wall_minute(local) if inclusive else local
+    start_date = wall.date()
+    start_hour = wall.hour
+    start_minute = wall.minute
     hours = sorted(spec.hours)
     minutes = sorted(spec.minutes)
     end_date = start_date + timedelta(days=max(1, max_years) * 366)
@@ -219,4 +267,5 @@ __all__ = [
     "CronSpec",
     "next_cron_after",
     "parse_cron",
+    "recent_cron_times",
 ]

@@ -51,8 +51,8 @@ function emptyRow(): ConditionDraft {
   return { kind: 'file_exists', path: '', value: '', command: '', timeoutS: '' }
 }
 
-export function emptyDraft(): GoalDraft {
-  return { objective: '', maxRounds: '', rows: [], note: '' }
+export function emptyDraft(withFile = false): GoalDraft {
+  return { objective: '', maxRounds: '', rows: withFile ? [emptyRow()] : [], note: '' }
 }
 
 export function draftFromGoal(goal: Goal): GoalDraft {
@@ -207,6 +207,128 @@ export function goalMutationError(
   return { message: errorText(err), stale: false }
 }
 
+/** 正式任务与旧 Goal 共用编辑行；命令型验收只对支持它的旧入口开放。 */
+export function ConditionFields({ rows, onChange, filesOnly = false }: {
+  rows: ConditionDraft[]
+  onChange: (rows: ConditionDraft[]) => void
+  filesOnly?: boolean
+}) {
+  const setRow = (index: number, patch: Partial<ConditionDraft>) =>
+    onChange(rows.map((row, i) => i === index ? { ...row, ...patch } : row))
+  const addRow = () => { if (rows.length < MAX_CONDITIONS) onChange([...rows, emptyRow()]) }
+  const removeRow = (index: number) => onChange(rows.filter((_, i) => i !== index))
+  return (
+    <div className="field">
+      <span className="field__label">
+        {filesOnly ? '文件完成条件 · 全部满足才可通过程序核验' : `权威验收条件（可选，最多 ${MAX_CONDITIONS} 条；全部满足才算程序核验通过）`}
+      </span>
+      {!filesOnly && rows.length === 0 && (
+        <span className="small faint">未设置条件：只能靠人工确认完成。</span>
+      )}
+      {filesOnly && rows.some(row => row.kind !== 'file_exists') && (
+        <span className="small faint">比对文本保留首尾空格，换行按 LF 提交。</span>
+      )}
+      {rows.map((row, index) => {
+        const meta = KINDS.find((item) => item.value === row.kind) ?? KINDS[0]
+        return (
+          <div className="goalform__row" key={index}>
+            <select
+              className="field__input goalform__kind"
+              value={row.kind}
+              aria-label={`验收条件 ${index + 1} 类型`}
+              onChange={(event) => {
+                const kind = event.target.value as ConditionDraft['kind']
+                const next: Partial<ConditionDraft> = { kind }
+                if (kind === 'command_exit_zero') {
+                  // 命令型条件默认在工作区根目录执行。
+                  if (!row.path.trim()) next.path = '.'
+                  next.value = ''
+                } else {
+                  next.command = ''
+                  next.timeoutS = ''
+                }
+                setRow(index, next)
+              }}
+            >
+              {KINDS.filter(item => !filesOnly || !item.needsCommand).map((item) => (
+                <option key={item.value} value={item.value}>
+                  {item.label}
+                </option>
+              ))}
+            </select>
+            <input
+              className="field__input"
+              value={row.path}
+              aria-label={`验收条件 ${index + 1} 路径`}
+              placeholder={
+                meta.needsCommand
+                  ? '命令工作目录（相对工作区，默认 .）'
+                  : '相对工作区的路径，例如 outputs/report.md'
+              }
+              onChange={(event) => setRow(index, { path: event.target.value })}
+            />
+            {meta.needsValue && (filesOnly ? (
+              <textarea
+                className="field__input goalform__textarea"
+                rows={3}
+                value={row.value}
+                aria-label={`验收条件 ${index + 1} 期望文本`}
+                placeholder="期望文本（可多行）"
+                onChange={event => setRow(index, { value: event.target.value })}
+              />
+            ) : (
+              <input
+                className="field__input"
+                value={row.value}
+                aria-label={`验收条件 ${index + 1} 期望文本`}
+                placeholder="期望文本"
+                onChange={(event) => setRow(index, { value: event.target.value })}
+              />
+            ))}
+            {meta.needsCommand && (
+              <>
+                <input
+                  className="field__input"
+                  value={row.command ?? ''}
+                  aria-label={`验收条件 ${index + 1} 命令`}
+                  placeholder="要执行的命令（退出码须为 0）"
+                  onChange={(event) => setRow(index, { command: event.target.value })}
+                />
+                <input
+                  className="field__input"
+                  value={row.timeoutS ?? ''}
+                  inputMode="numeric"
+                  aria-label={`验收条件 ${index + 1} 超时秒数`}
+                  placeholder="超时秒数（可选，默认 120）"
+                  onChange={(event) => setRow(index, { timeoutS: event.target.value })}
+                />
+              </>
+            )}
+            <button
+              type="button"
+              className="icon-btn"
+              onClick={() => removeRow(index)}
+              aria-label={`删除验收条件 ${index + 1}`}
+              title="删除这一条"
+            >
+              <Icon name="trash" size={14} />
+            </button>
+          </div>
+        )
+      })}
+      <button
+        type="button"
+        className="btn btn--ghost btn--tiny"
+        onClick={addRow}
+        disabled={rows.length >= MAX_CONDITIONS}
+      >
+        <Icon name="plus" size={13} />
+        添加验收条件
+      </button>
+    </div>
+  )
+}
+
 interface GoalEditorProps {
   sessionId: string
   mode: 'create' | 'amend'
@@ -224,26 +346,6 @@ export function GoalEditor({ sessionId, mode, goal, onSaved, onClose, onStale }:
   const [error, setError] = useState<string | null>(null)
   const [notice, setNotice] = useState<string | null>(null)
   const [busy, setBusy] = useState(false)
-
-  const setRow = (index: number, patch: Partial<ConditionDraft>) => {
-    setDraft((prev) => ({
-      ...prev,
-      rows: prev.rows.map((row, i) => (i === index ? { ...row, ...patch } : row)),
-    }))
-    setNotice(null)
-  }
-
-  const addRow = () => {
-    setDraft((prev) =>
-      prev.rows.length >= MAX_CONDITIONS ? prev : { ...prev, rows: [...prev.rows, emptyRow()] },
-    )
-    setNotice(null)
-  }
-
-  const removeRow = (index: number) => {
-    setDraft((prev) => ({ ...prev, rows: prev.rows.filter((_, i) => i !== index) }))
-    setNotice(null)
-  }
 
   async function submit() {
     if (busy) return
@@ -341,102 +443,10 @@ export function GoalEditor({ sessionId, mode, goal, onSaved, onClose, onStale }:
             />
           </label>
 
-          <div className="field">
-            <span className="field__label">
-              权威验收条件（可选，最多 {MAX_CONDITIONS} 条；全部满足才算程序核验通过）
-            </span>
-            {draft.rows.length === 0 && (
-              <span className="small faint">未设置条件：只能靠人工确认完成。</span>
-            )}
-            {draft.rows.map((row, index) => {
-              const meta = KINDS.find((item) => item.value === row.kind) ?? KINDS[0]
-              return (
-                <div className="goalform__row" key={index}>
-                  <select
-                    className="field__input goalform__kind"
-                    value={row.kind}
-                    aria-label={`验收条件 ${index + 1} 类型`}
-                    onChange={(event) => {
-                      const kind = event.target.value as ConditionDraft['kind']
-                      const next: Partial<ConditionDraft> = { kind }
-                      if (kind === 'command_exit_zero') {
-                        // 命令型条件默认在工作区根目录执行。
-                        if (!row.path.trim()) next.path = '.'
-                        next.value = ''
-                      } else {
-                        next.command = ''
-                        next.timeoutS = ''
-                      }
-                      setRow(index, next)
-                    }}
-                  >
-                    {KINDS.map((item) => (
-                      <option key={item.value} value={item.value}>
-                        {item.label}
-                      </option>
-                    ))}
-                  </select>
-                  <input
-                    className="field__input"
-                    value={row.path}
-                    aria-label={`验收条件 ${index + 1} 路径`}
-                    placeholder={
-                      meta.needsCommand
-                        ? '命令工作目录（相对工作区，默认 .）'
-                        : '相对工作区的路径，例如 outputs/report.md'
-                    }
-                    onChange={(event) => setRow(index, { path: event.target.value })}
-                  />
-                  {meta.needsValue && (
-                    <input
-                      className="field__input"
-                      value={row.value}
-                      aria-label={`验收条件 ${index + 1} 期望文本`}
-                      placeholder="期望文本"
-                      onChange={(event) => setRow(index, { value: event.target.value })}
-                    />
-                  )}
-                  {meta.needsCommand && (
-                    <>
-                      <input
-                        className="field__input"
-                        value={row.command ?? ''}
-                        aria-label={`验收条件 ${index + 1} 命令`}
-                        placeholder="要执行的命令（退出码须为 0）"
-                        onChange={(event) => setRow(index, { command: event.target.value })}
-                      />
-                      <input
-                        className="field__input"
-                        value={row.timeoutS ?? ''}
-                        inputMode="numeric"
-                        aria-label={`验收条件 ${index + 1} 超时秒数`}
-                        placeholder="超时秒数（可选，默认 120）"
-                        onChange={(event) => setRow(index, { timeoutS: event.target.value })}
-                      />
-                    </>
-                  )}
-                  <button
-                    type="button"
-                    className="icon-btn"
-                    onClick={() => removeRow(index)}
-                    aria-label={`删除验收条件 ${index + 1}`}
-                    title="删除这一条"
-                  >
-                    <Icon name="trash" size={14} />
-                  </button>
-                </div>
-              )
-            })}
-            <button
-              type="button"
-              className="btn btn--ghost btn--tiny"
-              onClick={addRow}
-              disabled={draft.rows.length >= MAX_CONDITIONS}
-            >
-              <Icon name="plus" size={13} />
-              添加验收条件
-            </button>
-          </div>
+          <ConditionFields rows={draft.rows} onChange={rows => {
+            setDraft(prev => ({ ...prev, rows }))
+            setNotice(null)
+          }} />
 
           <label className="field">
             <span className="field__label">备注（可选，写入目标/验收记录）</span>

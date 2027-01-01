@@ -1,7 +1,7 @@
 /**
  * 地址栏状态（URL 即「我现在在哪」）：
  * 一级视图只剩 5 个：?view=chat(默认)|tasks|proactive|observability|settings
- * ?session= · ?file= · ?browse=1 · ?settings=model|caps|memory|device|look|advanced|diag
+ * ?session= · ?file= · ?browse=1 · ?root=（显式浏览根，不是执行根） · ?settings=model|caps|memory|device|look|advanced|diag
  * ?theme=light|dark · ?skin=whale|professional · ?avatar=off · ?permission= · ?reset=1
  *
  * 旧链接兼容（原一级入口已并入系统设置）：
@@ -59,8 +59,7 @@ export function readView(): View {
 
 /** 旧链接 `?view=code&file=…` 与新的 `?file=…` 一样：在对话里滑出文件抽屉。 */
 export function readFileFromUrl(): string | null {
-  // 手机上不提供文件预览（方案 A）：直接忽略地址里的文件参数。
-  if (window.matchMedia('(max-width: 720px)').matches) return null
+  // 窄屏复用同一文件区的单列布局，深链/刷新与点击入口保持一致。
   if (readView() !== 'chat') return null
   const file = new URLSearchParams(window.location.search).get('file')
   return file && file.trim() ? file : null
@@ -68,9 +67,17 @@ export function readFileFromUrl(): string | null {
 
 /** `?browse=1`：不点具体文件，直接把文件抽屉开在「浏览工作区目录」上。 */
 export function readBrowseFromUrl(): boolean {
-  if (window.matchMedia('(max-width: 720px)').matches) return false
   if (readView() !== 'chat') return false
   return new URLSearchParams(window.location.search).get('browse') === '1'
+}
+
+/** Explicit browse root; an orphan root must not open the file pane.
+ * This is navigation context only, never authorization or a session execution cwd.
+ */
+export function readBrowseRootFromUrl(): string | null {
+  if (!readBrowseFromUrl() && readFileFromUrl() === null) return null
+  const root = new URLSearchParams(window.location.search).get('root')
+  return root && root.trim() ? root : null
 }
 
 /** `?settings=model|caps|memory|device|look|advanced|diag` 直接打开设置到对应分区（`settings=1` 等同 model）。 */

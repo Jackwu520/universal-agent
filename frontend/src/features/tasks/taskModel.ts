@@ -1,8 +1,7 @@
 /**
  * 任务中心的展示模型（TASK-07 / TASK-08）。
  *
- * 单一事实来源是后端的任务相位投影（`GET /sessions/{id}` 的 `task` + `goal`）与
- * 会话实时状态（`GET /sessions/{id}/status`、`/approvals`）。前端**只做映射**：
+ * 正式任务取 `/task-views` 的任务四态；仅旧 Goal 投影回落到会话状态。前端只做映射：
  * - 不凭 `agent/turn-end` 或模型输出判定任务完成；
  * - 不自己发明任务状态机（暂停/继续/取消等能力以后端真实接口为准）；
  * - `complete` 与 `unverified` 必须分开显示（未通过核验不能写成「已完成」）。
@@ -15,14 +14,30 @@ import type {
   SessionMeta,
   SessionStatus,
   TaskActions,
+  TaskOperationMode,
   TaskProjection,
   TaskViewRecord,
   Todo,
 } from '../../core/contracts/types'
 import { verificationSummary, type VerificationSummary } from '../../core/state/goal'
 
+export const TASK_OPERATION_LABEL: Record<TaskOperationMode, string> = {
+  read_only: '只读', limited_edit: '限定编辑', controlled_execution: '受控执行',
+}
+
+/** 无法识别的服务端值不得在界面上猜成可编辑/可执行。 */
+export function taskOperationMode(value: unknown): TaskOperationMode | undefined {
+  return typeof value === 'string' && Object.hasOwn(TASK_OPERATION_LABEL, value)
+    ? value as TaskOperationMode : undefined
+}
+
 export type TaskUiStatus =
   | 'running'
+  | 'queued'
+  | 'waiting_input'
+  | 'waiting_child'
+  | 'failed'
+  | 'unknown'
   | 'waiting_approval'
   | 'background'
   | 'paused'
@@ -48,11 +63,19 @@ export interface TaskView {
   requirementsVersion: number | null
   /** 任务修订号（改要求 CAS 用）。 */
   revision: number | null
+  roundBudget?: TaskViewRecord['round_budget']
+  operationMode?: TaskOperationMode
   primarySessionId: string | null
   sessionIds: string[]
   /** 兼容字段：主会话，仅用于展示与打开会话，不参与任务裁决。 */
   sessionId: string
   meta: SessionMeta
+  objective?: string | null
+  updatedAt?: string
+  /** 同一修订的在途读取排序，只在当前面板内有意义。 */
+  readSequence?: number
+  /** 会话详情补全前的任务状态和能力签名；同版本轮询不应丢掉已补全信息。 */
+  aggregateSignal?: string
   goal: Goal | null
   projection: TaskProjection | null
   todos: Todo[]
@@ -93,6 +116,7 @@ export interface TaskView {
 
 /** 后端权威状态字段：TaskSignals 与 TaskExtra 共用同一组可选信号（避免两处重复声明）。 */
 export interface TaskStateFields {
+  source?: 'unified' | 'legacy_goal'
   /** 聚合接口返回的在途待审批计数（不构造假的 ApprovalRequest）。 */
   pendingApprovals?: number
   /** 聚合接口返回的进程内运行标记（会话未驻留内存时 status 查询拿不到它）。 */
@@ -116,11 +140,14 @@ export interface TaskExtra extends TaskStateFields {
   recovery?: RecoveryView | null
   driverInflight?: boolean
   taskId?: string
-  source?: 'unified' | 'legacy_goal'
+  objective?: string | null
+  updatedAt?: string
   requirementsVersion?: number | null
   primarySessionId?: string | null
   sessionIds?: string[]
   revision?: number | null
+  roundBudget?: TaskViewRecord['round_budget']
+  operationMode?: TaskOperationMode
   /** FIX-05：原任务书摘要与待确认变更提案（unified 任务才有）。 */
   brief?: TaskViewRecord['brief']
   briefChangeProposal?: TaskViewRecord['brief_change_proposal']
@@ -128,6 +155,11 @@ export interface TaskExtra extends TaskStateFields {
 
 export const TASK_STATUS_LABEL: Record<TaskUiStatus, string> = {
   running: '执行中',
+  queued: '等待执行',
+  waiting_input: '等待输入',
+  waiting_child: '等待子任务',
+  failed: '执行失败',
+  unknown: '运行状态待核实',
   waiting_approval: '等待审批',
   background: '后台运行',
   paused: '已暂停',
@@ -143,6 +175,11 @@ export const TASK_STATUS_LABEL: Record<TaskUiStatus, string> = {
 
 export const TASK_STATUS_TONE: Record<TaskUiStatus, string> = {
   running: 'run',
+  queued: 'mute',
+  waiting_input: 'warn',
+  waiting_child: 'info',
+  failed: 'danger',
+  unknown: 'mute',
   waiting_approval: 'seal',
   background: 'info',
   paused: 'mute',
@@ -161,26 +198,39 @@ function isRunningSignal(status: SessionStatus | null, running?: boolean): boole
   return status?.status === 'running' || running === true
 }
 
+export function hasTaskState(source?: TaskView['source'], status?: string): boolean {
+  return source !== 'legacy_goal' && !!status && status !== 'unknown'
+}
+
 /** 把后端信号映射成界面状态。正式任务先按 UnifiedTask 四态裁决，旧投影再回落会话相位。 */
 export function deriveTaskStatus(signals: TaskSignals): TaskUiStatus {
   const { goal, projection, status, approvals } = signals
   const running = isRunningSignal(status, signals.running)
   const pending = approvals.length > 0 || (signals.pendingApprovals ?? 0) > 0
-  const biz = signals.taskStatus && signals.taskStatus !== 'unknown' ? signals.taskStatus : null
+  const biz = signals.taskStatus
   const vstate = signals.verificationState ?? 'unknown'
   const run = signals.runState ?? 'unknown'
-  if (biz) {
+  if (hasTaskState(signals.source, biz)) {
     if (biz === 'cancelled') return 'cancelled'
     if (biz === 'archived') return 'archived'
-    if (biz === 'completed') return vstate === 'verified' ? 'verified' : 'unverified'
+    if (biz === 'completed') return vstate === 'verified' && projection?.verification_source !== 'model' ? 'verified' : 'unverified'
     if (biz === 'paused') return 'paused'
-    if (biz === 'blocked') return 'blocked'
+    if (biz === 'blocked') {
+      // 旧响应中带 goal_id 的 blocker 属于会话 Goal，不作为正式任务的失败证据。
+      if (projection?.goal_id || !projection?.blocker) return 'blocked'
+      if (projection.status === 'needs_repair') return 'interrupted'
+      return projection.status === 'blocked' ? 'failed' : 'blocked'
+    }
     if (biz === 'pending' || biz === 'active') {
-      if (running) return pending ? 'waiting_approval' : 'running'
       if (run === 'wait_approval' || pending) return 'waiting_approval'
       if (run === 'wait_verify') return 'unverified'
-      return 'background'
+      if (run === 'wait_input') return 'waiting_input'
+      if (run === 'wait_child') return 'waiting_child'
+      if (run === 'blocked') return 'blocked'
+      if (run === 'running' || signals.running) return 'running'
+      if (run === 'idle' || biz === 'pending') return 'queued'
     }
+    return 'unknown'
   }
   // legacy_goal：没有正式任务四态，保留按会话 Goal 相位的只读推导。
   if (!goal && (!projection || projection.status === 'no_goal')) {
@@ -232,6 +282,22 @@ export function fallbackActions(
   }
 }
 
+function taskVerification(extra: TaskExtra, projection: TaskProjection | null): VerificationSummary | null {
+  const state = extra.verificationState
+  if (state !== 'verified' && state !== 'unverified') return null
+  const source = projection?.verification_source ?? 'unknown'
+  const declared = source === 'model'
+  return {
+    state: declared ? 'declared' : state,
+    label: declared ? '模型声明，尚未核验' : state === 'verified' ? '核验通过' : '未通过核验',
+    source,
+    reason: projection?.verification_reason ?? '',
+    checkedAt: '',
+    evidence: projection?.evidence ?? [],
+    live: false,
+  }
+}
+
 export function buildTaskView(
   meta: SessionMeta,
   goal: Goal | null,
@@ -241,9 +307,15 @@ export function buildTaskView(
   approvals: ApprovalRequest[],
   extra: TaskExtra = {},
 ): TaskView {
-  const running = isRunningSignal(status, extra.running)
-  const pendingApprovals = extra.pendingApprovals ?? approvals.length
+  const source = extra.source ?? 'legacy_goal'
+  const scoped = hasTaskState(source, extra.taskStatus)
+  const live = extra.taskStatus === 'active' || extra.taskStatus === 'pending' || extra.taskStatus === 'blocked'
+  const pendingApprovals = scoped && !live ? 0 : Math.max(extra.pendingApprovals ?? 0, approvals.length)
+  const running = scoped
+    ? live && (extra.running === true || (extra.taskStatus !== 'blocked' && extra.runState === 'running'))
+    : isRunningSignal(status, extra.running)
   const state = deriveTaskStatus({
+    source,
     goal,
     projection,
     status,
@@ -255,18 +327,22 @@ export function buildTaskView(
     runState: extra.runState,
     notifyState: extra.notifyState,
   })
-  const verification = verificationSummary(goal, projection)
+  const verification = scoped ? taskVerification(extra, projection) : verificationSummary(goal, projection)
+  const actions = extra.actions ?? fallbackActions(goal, projection, running, extra.driverInflight)
   const verifiable =
     goal !== null &&
     goal.phase === 'complete' &&
     verification?.state !== 'verified' &&
     !running
-  const canConfirm =
-    verifiable &&
-    (state === 'unverified' || projection?.status === 'unverified') &&
-    projection?.status !== 'no_goal'
+  const canConfirm = source === 'unified'
+    ? state === 'unverified' && !running && (extra.actions?.confirm === true || extra.actions?.verify === true)
+    : verifiable &&
+      (state === 'unverified' || projection?.status === 'unverified') &&
+      projection?.status !== 'no_goal'
   const reason =
-    state === 'blocked'
+    state === 'failed' || (scoped && state === 'interrupted')
+      ? projection?.reason || projection?.blocker || null
+    : state === 'blocked'
       ? goal?.blocker || projection?.reason || '目标被外部条件阻塞'
       : state === 'unverified'
         ? verification?.reason || projection?.reason || '完成声明尚未通过核验，等待人工确认'
@@ -275,8 +351,9 @@ export function buildTaskView(
           : state === 'interrupted'
             ? extra.recovery?.message || '上一轮被中断，等待恢复或继续'
             : null
-  const actions = extra.actions ?? fallbackActions(goal, projection, running, extra.driverInflight)
-  const source = extra.source ?? 'legacy_goal'
+  const canCancel = source === 'unified' && actions.cancel === true &&
+    !['cancelled', 'archived', 'completed'].includes(extra.taskStatus ?? '')
+  const primary = extra.primarySessionId === undefined ? meta.session_id : extra.primarySessionId
   return {
     taskId: extra.taskId ?? meta.session_id,
     source,
@@ -286,10 +363,15 @@ export function buildTaskView(
     notifyState: extra.notifyState ?? 'unknown',
     requirementsVersion: extra.requirementsVersion ?? null,
     revision: extra.revision ?? null,
-    primarySessionId: extra.primarySessionId ?? meta.session_id,
+    roundBudget: scoped ? extra.roundBudget : undefined,
+    // 操作上限是独立的持久事实；未知业务态不得吞掉已识别的正式任务模式。
+    operationMode: source === 'unified' ? extra.operationMode : undefined,
+    primarySessionId: primary,
     sessionIds: extra.sessionIds ?? [meta.session_id],
-    sessionId: meta.session_id,
+    sessionId: primary ?? '',
     meta,
+    objective: extra.objective,
+    updatedAt: extra.updatedAt,
     goal,
     projection,
     todos,
@@ -297,26 +379,26 @@ export function buildTaskView(
     label: TASK_STATUS_LABEL[state],
     reason,
     running,
-    approvals,
+    approvals: pendingApprovals ? approvals : [],
     verification,
     canConfirm,
-    canStop: running,
+    canStop: running && (!scoped || canCancel),
     exportable: goal !== null || todos.length > 0,
     actions,
     recovery: extra.recovery ?? null,
     pendingApprovals,
     brief: extra.brief ?? undefined,
     briefChangeProposal: extra.briefChangeProposal ?? undefined,
-    canPause: actions.pause,
-    canResume: actions.resume,
-    canClear: actions.clear,
-    canReverify: actions.reverify,
-    canCancelDriver: actions.cancel_driver,
-    canCancelTurn: running || actions.cancel_turn,
-    canCancel: source === 'unified' && actions.cancel === true,
+    canPause: actions.pause && (!scoped || extra.taskStatus === 'active' || extra.taskStatus === 'blocked'),
+    canResume: actions.resume && (!scoped || extra.taskStatus === 'paused'),
+    canClear: !scoped && actions.clear,
+    canReverify: actions.reverify && (!scoped || (state === 'unverified' && !running)),
+    canCancelDriver: source === 'legacy_goal' && actions.cancel_driver,
+    canCancelTurn: source === 'legacy_goal' && (running || actions.cancel_turn),
+    canCancel,
     canArchive: source === 'unified' && actions.archive === true,
     canAmend: source === 'unified' && actions.amend === true,
-    canVerify: source === 'unified' && actions.verify === true,
+    canVerify: canConfirm && source === 'unified' && actions.verify === true,
   }
 }
 
@@ -326,24 +408,38 @@ export function isTaskCandidate(view: TaskView): boolean {
 }
 
 export type TaskBucket = 'attention' | 'active' | 'done'
+export type TaskFilter = 'all' | TaskBucket | TaskUiStatus
+
+export function matchesFilter(task: TaskView, filter: TaskFilter): boolean {
+  if (filter === 'all' || taskBucket(task) === filter || task.status === filter) return true
+  // 独立 DAG 节点可与受阻节点并存。保留主状态，同时让真实待批和在途任务可检索。
+  if (filter === 'waiting_approval') return task.pendingApprovals > 0
+  if (filter === 'running') return task.running || task.status === 'background'
+  return false
+}
 
 /** 侧栏和任务面板使用同一分组，已结束的记录不占用侧栏。 */
 export function taskBucket(task: TaskView): TaskBucket {
-  if (task.pendingApprovals > 0 || ['waiting_approval', 'blocked', 'unverified', 'interrupted', 'exhausted'].includes(task.status)) {
+  if (task.pendingApprovals > 0 || ['waiting_approval', 'waiting_input', 'blocked', 'failed', 'unverified', 'interrupted', 'exhausted', 'unknown'].includes(task.status)) {
     return 'attention'
   }
-  if (['running', 'background', 'paused'].includes(task.status)) return 'active'
+  if (['running', 'background', 'paused', 'queued', 'waiting_child'].includes(task.status)) return 'active'
   return 'done'
 }
 
 export function taskTitle(view: TaskView): string {
-  return view.goal?.objective || view.meta.title || '未命名会话'
+  return view.brief?.objective || view.objective || view.goal?.objective || view.meta.title || '未命名任务'
 }
 
 /** 按「需要人关注 > 运行中 > 其余」排序，同组内新的在前。 */
 export function sortTasks(views: TaskView[]): TaskView[] {
   const weight: Record<TaskUiStatus, number> = {
     waiting_approval: 0,
+    waiting_input: 1,
+    failed: 1,
+    unknown: 3,
+    waiting_child: 5,
+    queued: 5,
     blocked: 1,
     unverified: 2,
     interrupted: 3,
@@ -359,13 +455,20 @@ export function sortTasks(views: TaskView[]): TaskView[] {
   return [...views].sort((a, b) => {
     const diff = weight[a.status] - weight[b.status]
     if (diff !== 0) return diff
-    return b.meta.created.localeCompare(a.meta.created)
+    return (b.updatedAt || b.meta.created).localeCompare(a.updatedAt || a.meta.created)
   })
 }
 
 /** 人工确认接口的 409 冲突码 → 给用户看的一句话。 */
+/** 创建和追加共同的输入边界，不把空白、小数或指数解析成授权。 */
+export function taskRounds(text: string): number | null {
+  return /^[1-9]\d{0,4}$/.test(text) && Number(text) <= 10000 ? Number(text) : null
+}
+
 export function confirmConflictMessage(code: string | null): string {
   switch (code) {
+    case 'TASK_STALE':
+      return '任务已更新，本次修改未生效。请核对最新版本后再操作。'
     case 'GOAL_ID_MISMATCH':
       return '目标已经换了（ID 不一致），状态未修改。已刷新任务信息，请核对后再确认。'
     case 'GOAL_REVISION_MISMATCH':

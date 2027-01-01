@@ -10,6 +10,8 @@ import json
 from pathlib import Path
 from typing import Any
 
+import pytest
+
 from fakes.fake_llm import text_stream, tool_stream
 from fakes.loop_harness import START, EchoArgs, Harness, types_of
 from universal_agent.agent.runtime_events import EVENT_TOOL_FINISH
@@ -304,6 +306,44 @@ async def test_step_budget_blocks_turn(tmp_path: Path) -> None:
     assert result.reason is TurnEndReason.BLOCKED
     assert result.steps == 3
     assert log.events[-1].data["reason"] == TurnEndReason.BLOCKED
+
+
+async def test_turn_checkpoint_preserves_first_precancel_and_empty_inbox(tmp_path: Path) -> None:
+    harness = Harness(tmp_path, [text_stream("继续")], mode=PermissionMode.ALLOW)
+    agent, fake, _ = await harness.build()
+    old = agent.cancel_token
+    agent.cancel(CancelCause.PARENT, reason="parent")
+    with agent.turn_checkpoint() as token:
+        assert token is old
+        agent.cancel(CancelCause.USER, reason="later")
+    assert await agent.run_turn() is None and agent.cancel_token is old
+    agent.send("不能忽略预取消")
+    first = await agent.run_turn()
+    assert first is not None and first.reason is TurnEndReason.ABORTED
+    assert first.cancel_cause == "parent" and old.reason == "parent"
+    assert not fake.calls
+    assert await agent.run_turn() is None and agent.cancel_token is old
+    agent.send("下一轮")
+    second = await agent.run_turn()
+    assert second is not None and second.reason is TurnEndReason.COMPLETED
+    assert agent.cancel_token is not old and not agent.cancel_token.cancelled
+
+
+async def test_failed_checkpoint_consumes_only_its_own_stop(tmp_path: Path) -> None:
+    harness = Harness(tmp_path, [text_stream("继续")], mode=PermissionMode.ALLOW)
+    agent, fake, _ = await harness.build()
+    with pytest.raises(OSError, match="checkpoint"), agent.turn_checkpoint() as interrupted:
+        agent.cancel(CancelCause.USER, reason="stop")
+        agent.cancel(CancelCause.DISPOSED)
+        raise OSError("checkpoint")
+    assert interrupted is agent.cancel_token and interrupted.reason == "stop"
+    assert interrupted.cause is CancelCause.USER and not fake.calls
+    with agent.turn_checkpoint() as current:
+        assert current is not interrupted and not current.cancelled
+    agent.send("继续")
+    result = await agent.run_turn()
+    assert result is not None and result.reason is TurnEndReason.COMPLETED
+    assert agent.cancel_token is current and fake.calls == 1
 
 
 async def test_multi_turn_and_resume(tmp_path: Path) -> None:

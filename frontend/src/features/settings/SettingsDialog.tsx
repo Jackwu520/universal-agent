@@ -1,4 +1,4 @@
-import { useCallback, useEffect, useState } from 'react'
+import { useCallback, useEffect, useLayoutEffect, useRef, useState } from 'react'
 
 import { api, errorText } from '../../core/api/client'
 import type {
@@ -1575,6 +1575,11 @@ function UpdateSection() {
 }
 
 export function WorkspaceSection({ onSwitched }: { onSwitched: () => void }) {
+  const mounted = useRef(false)
+  useLayoutEffect(() => {
+    mounted.current = true
+    return () => { mounted.current = false }
+  }, [])
   const [view, setView] = useState<WorkspacesView | null>(null)
   const [busy, setBusy] = useState<string | null>(null)
   const [error, setError] = useState<string | null>(null)
@@ -1596,8 +1601,10 @@ export function WorkspaceSection({ onSwitched }: { onSwitched: () => void }) {
     setNotice('')
     try {
       await api.switchWorkspace(path)
-      setNotice(`已切换到「${name}」`)
-      load()
+      if (mounted.current) {
+        setNotice(`已切换到「${name}」`)
+        load()
+      }
       onSwitched()
     } catch (exc: unknown) {
       setError(errorText(exc))

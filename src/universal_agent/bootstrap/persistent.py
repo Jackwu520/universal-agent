@@ -35,7 +35,9 @@ from __future__ import annotations
 
 import asyncio
 import logging
-from collections.abc import Callable
+from collections.abc import Callable, Iterator
+from contextlib import contextmanager
+from dataclasses import dataclass, field
 from typing import TYPE_CHECKING, Any
 
 from universal_agent.agent.loop import (
@@ -43,30 +45,23 @@ from universal_agent.agent.loop import (
 )
 from universal_agent.kernel.bus import TypedEventBus
 from universal_agent.kernel.cancel import CancelCause
-from universal_agent.kernel.task import (
-    TaskRunState,
-)
 from universal_agent.security.permission import (
     Approver,
     PermissionMode,
 )
 from universal_agent.session.log import SessionLog
-from universal_agent.task.driver import (
-    assess_task,
-)
 from universal_agent.task.rounds import (
     RoundBody,
     RoundReport,
     TaskHost,
-    _unified_run_state_ready,
-    _workspace_for,
-    bound_task_for_session,
+    _drive_round,
+    _round_target,
+    _RoundTarget,
     execute_driven_round,
     execute_unified_task_round,
     finalize_task_terminal,
     reconcile_terminal_settlements,
 )
-from universal_agent.task.verification import shell_sandbox_of
 
 if TYPE_CHECKING:
     from universal_agent.bootstrap.application import Runtime
@@ -74,16 +69,6 @@ if TYPE_CHECKING:
 _LOGGER = logging.getLogger(__name__)
 
 _DRIVER_STOP_WAIT_S = 10.0
-# 这些运行态已经由结构化原因分类：没有新事件（子任务回传/审批释放）就不再空转。
-# WAIT_INPUT（FIX-01）例外：有新用户输入时由 _unified_run_state_ready 恢复驱动。
-_WAIT_RUN_STATES = frozenset(
-    {
-        TaskRunState.WAIT_CHILD.value,
-        TaskRunState.WAIT_APPROVAL.value,
-        TaskRunState.WAIT_VERIFY.value,
-        TaskRunState.WAIT_INPUT.value,
-    }
-)
 
 
 def _proactive_claim_gate(runtime: Any) -> Callable[[Any, str], str | None]:
@@ -236,6 +221,19 @@ class RuntimeTaskHost:
         return True
 
 
+@dataclass(slots=True)
+class _ScheduledRound:
+    target: _RoundTarget
+    task: asyncio.Task[RoundReport] = field(init=False)
+    prevented: bool = False
+
+
+@dataclass(frozen=True, slots=True)
+class _StopRequest:
+    target: _RoundTarget | None
+    signalled: bool
+
+
 class PersistentTaskDriver:
     """后台任务驱动：轮询所有会话，对"该继续干"的目标自动续跑。
 
@@ -261,8 +259,10 @@ class PersistentTaskDriver:
         self._max_concurrent = max(1, int(max_concurrent_rounds))
         self._loop_task: asyncio.Task[None] | None = None
         self._stop_event = asyncio.Event()
-        self._stopping = False
-        self._inflight: dict[str, asyncio.Task[RoundReport]] = {}
+        # 会话按创建时间倒序排列；不能让总是忙或在宿主恢复时失败的队首独占槽位。
+        self._scan_after: str | None = None
+        self._inflight: dict[str, _ScheduledRound] = {}
+        self._stopping_sessions: dict[str, int] = {}
         self._reports: dict[str, RoundReport] = {}
         self._completed_rounds = 0
         # R04：启动补偿只做一次；通知态回写槽在此注册（终态任务也能按 id 写回）。
@@ -291,7 +291,29 @@ class PersistentTaskDriver:
 
     @property
     def inflight(self) -> tuple[str, ...]:
-        return tuple(self._inflight)
+        return tuple(sid for sid, entry in self._inflight.items() if not entry.task.done())
+
+    @contextmanager
+    def request_user_stop(self, session_id: str, reason: str) -> Iterator[_StopRequest]:
+        """同步截住这一代；等调用方完成业务暂停再允许扫描，不等非重入会话锁。"""
+        pending = self._stopping_sessions
+        pending[session_id] = pending.get(session_id, 0) + 1
+        try:
+            entry = self._inflight.get(session_id)
+            if entry is None or entry.task.done():
+                yield _StopRequest(None, False)
+                return
+            # 在途包括刚排队和正在恢复常驻会话，只有宿主知道是否已取得执行权。
+            signalled = not entry.prevented and self._host.cancel_active(
+                session_id, cause=CancelCause.USER, reason=reason
+            )
+            if not signalled:
+                entry.prevented = True
+            yield _StopRequest(entry.target, signalled)
+        finally:
+            pending[session_id] -= 1
+            if not pending[session_id]:
+                del pending[session_id]
 
     # —— 生命周期 ——
 
@@ -299,7 +321,6 @@ class PersistentTaskDriver:
         """启动轮询循环。幂等：重复调用不会造出第二个驱动器。"""
         if self._loop_task is not None and not self._loop_task.done():
             return
-        self._stopping = False
         self._stop_event.clear()
         self._loop_task = asyncio.create_task(self._loop(), name="task-driver")
 
@@ -309,18 +330,17 @@ class PersistentTaskDriver:
         `stop()` 会调用它；统一生命周期在 await 任何组件停止之前先调它，
         保证关闭窗口里扫描循环不会再开出新轮次。
         """
-        self._stopping = True
         self._stop_event.set()
 
     async def stop(self) -> None:
         """停止驱动：不再开始新轮次，取消在途轮次（goal 保留 active 供重启续跑）。"""
         self.begin_shutdown()
-        for session_id in list(self._inflight):
+        for session_id in self.inflight:
             self._host.cancel_active(
                 session_id, cause=CancelCause.DISPOSED, reason="task driver stopping"
             )
         if self._inflight:
-            tasks = list(self._inflight.values())
+            tasks = [entry.task for entry in self._inflight.values()]
             try:
                 await asyncio.wait_for(
                     asyncio.gather(*tasks, return_exceptions=True), timeout=_DRIVER_STOP_WAIT_S
@@ -340,76 +360,91 @@ class PersistentTaskDriver:
     # —— 扫描与执行 ——
 
     def _reap(self) -> None:
-        for session_id in [sid for sid, task in self._inflight.items() if task.done()]:
-            task = self._inflight.pop(session_id)
-            if not task.cancelled():
+        for session_id, entry in list(self._inflight.items()):
+            if not entry.task.done():
+                continue
+            del self._inflight[session_id]
+            if not entry.task.cancelled():
                 # 取走异常，避免 "Task exception was never retrieved"
-                task.exception()
+                entry.task.exception()
 
     async def sweep_once(self) -> list[str]:
         """扫描一遍，为可驱动的会话启动轮次任务；返回本次启动的会话 id。"""
-        if self._stopping:
+        if self._stop_event.is_set():
             return []
         async with self._scan_lock:
             self._reap()
             metas = await self._runtime.list_sessions()
             launched: list[str] = []
-            for meta in metas:
-                if len(self._inflight) >= self._max_concurrent:
+            first = next(
+                (i + 1 for i, meta in enumerate(metas) if meta.session_id == self._scan_after),
+                0,
+            )
+            for offset in range(len(metas)):
+                if self._stop_event.is_set() or len(self._inflight) >= self._max_concurrent:
                     break
+                meta = metas[(first + offset) % len(metas)]
                 session_id = meta.session_id
-                if session_id in self._inflight:
+                if session_id in self._inflight or session_id in self._stopping_sessions:
                     continue
                 try:
+                    # 冷归档不反复读取完整归档和会话日志；open_session 让出后还要重查。
+                    if self._runtime.unified_tasks.archive_blocks_dispatch(session_id):
+                        continue
                     log = await self._runtime.open_session(session_id)
-                except Exception:
+                    target = _round_target(self._runtime, log, session_id)
+                except Exception as exc:
                     _LOGGER.warning(
-                        "task driver skipped unreadable session %s", session_id, exc_info=True
+                        "task driver skipped session %s (%s)", session_id, type(exc).__name__
                     )
                     continue
-                unified = bound_task_for_session(self._runtime.unified_tasks, session_id)
-                if unified is not None:
-                    # 绑定正式任务的会话只走统一任务链（正式任务唯一权威）：
-                    # PAUSED/BLOCKED(运行态未就绪)/PENDING/终态都不启动驱动，也不退回 Goal。
-                    drivable = unified.status.value in ("active", "blocked") and (
-                        _unified_run_state_ready(self._runtime.unified_tasks, unified, log)
-                    )
-                else:
-                    assessment = assess_task(
-                        log.events,
-                        workspace=_workspace_for(log, self._runtime),
-                        shell_sandbox=shell_sandbox_of(self._runtime),
-                    )
-                    drivable = assessment.drivable
-                if not drivable:
+                if self._stop_event.is_set():
+                    break
+                if target is None or session_id in self._stopping_sessions:
                     continue
-                task = asyncio.create_task(
-                    self._run_session(session_id), name=f"task-driver:{session_id}"
+                entry = _ScheduledRound(target)
+                entry.task = asyncio.create_task(
+                    self._run_session(entry), name=f"task-driver:{session_id}"
                 )
-                self._inflight[session_id] = task
+                self._inflight[session_id] = entry
+                self._scan_after = session_id
                 launched.append(session_id)
             return launched
 
     async def await_rounds(self) -> dict[str, RoundReport]:
         """等待当前所有在途轮次结束，返回这些会话的轮次报告（供测试/脚本使用）。"""
-        session_ids = list(self._inflight)
-        tasks = [self._inflight[sid] for sid in session_ids]
-        if tasks:
-            await asyncio.gather(*tasks, return_exceptions=True)
-        for sid in session_ids:
-            self._inflight.pop(sid, None)
-        return {sid: self._reports[sid] for sid in session_ids if sid in self._reports}
+        entries = self._inflight.copy()
+        results = await asyncio.gather(
+            *(entry.task for entry in entries.values()), return_exceptions=True
+        )
+        reports = {}
+        for (sid, entry), result in zip(entries.items(), results, strict=True):
+            if self._inflight.get(sid) is entry:
+                del self._inflight[sid]
+            if isinstance(result, RoundReport):
+                reports[sid] = result
+        return reports
 
-    async def _run_session(self, session_id: str) -> RoundReport:
-        if self._stopping:
+    async def _run_session(self, entry: _ScheduledRound) -> RoundReport:
+        target = entry.target
+        session_id = target.session_id
+        if entry.prevented or self._stop_event.is_set():
             # 任务已被调度但还没开始执行时驱动器就停了：不要再开新轮次。
-            report = RoundReport(False, detail="driver stopping")
+            report = RoundReport(
+                False, detail="user stop before dispatch" if entry.prevented else "driver stopping"
+            )
             self._reports[session_id] = report
             return report
         reports: list[RoundReport] = []
 
         async def body(log: SessionLog, agent: Agent, bus: TypedEventBus) -> None:
-            report = await execute_driven_round(
+            if entry.prevented:
+                reports.append(RoundReport(False, detail="user stop before dispatch"))
+                return
+            # 两个宿主都在持锁后调用 body。单次解析对应目标，失配不改派。
+            report = await _drive_round(
+                expected=target,
+                stopping=self._stop_event.is_set,
                 runtime=self._runtime,
                 log=log,
                 agent=agent,
@@ -429,7 +464,10 @@ class PersistentTaskDriver:
             self._reports[session_id] = report
             return report
         if not acquired:
-            report = RoundReport(False, detail="session busy")
+            # 同时遇到忙锁和明确阻发时保留用户这一代的停止原因。
+            report = RoundReport(
+                False, detail="user stop before dispatch" if entry.prevented else "session busy"
+            )
         elif reports:
             report = reports[-1]
         else:
@@ -460,15 +498,50 @@ class PersistentTaskDriver:
         与 `_recover_task_notifications` 分开执行：通知恢复不覆盖完整终态结算，
         结算失败也不阻止随后的通知补发（两者各自幂等、各自重试）。
         """
-        return await reconcile_terminal_settlements(self._runtime)
+        tasks = self._runtime.unified_tasks
+        terminal_statuses = {"completed", "cancelled", "archived"}
+        for task in tasks.list_tasks():
+            if (
+                task.status.value in terminal_statuses
+                and task.notify_state == "pending"
+                and not task.settlement_pending
+            ):
+                # Preserve legacy settlement work before notification recovery can
+                # advance notify_state. Reuse the existing durable marker.
+                tasks.set_settlement_pending(
+                    task.id, True, reason="startup legacy terminal settlement pending"
+                )
+        result = await reconcile_terminal_settlements(self._runtime)
+        if any(
+            task.status.value in terminal_statuses and task.settlement_pending
+            for task in tasks.list_tasks()
+        ):
+            # Reconciliation deliberately catches per-task failures. A normal
+            # return therefore does not prove that all settlements completed.
+            raise RuntimeError("terminal task settlements remain pending")
+        return result
 
     async def _loop(self) -> None:
-        while not self._stopping:
+        while not self._stop_event.is_set():
             try:
                 if not self._notify_recovered:
-                    self._notify_recovered = True
-                    await self._recover_terminal_settlements()
-                    await self._recover_task_notifications()
+                    recovered = True
+                    for recover in (
+                        self._recover_terminal_settlements,
+                        self._recover_task_notifications,
+                    ):
+                        try:
+                            await recover()
+                        except asyncio.CancelledError:
+                            raise
+                        except Exception:
+                            recovered = False
+                            _LOGGER.exception(
+                                "task driver startup recovery failed: %s", recover.__name__
+                            )
+                    # Both phases are idempotent; retry incomplete recovery on the next scan.
+                    # A failure must not block the other phase or the normal task sweep.
+                    self._notify_recovered = recovered
                 self._reap()
                 await self.sweep_once()
             except asyncio.CancelledError:

@@ -115,6 +115,7 @@ async def test_personal_session_does_not_follow_global_workspace(tmp_path: Path)
     try:
         client, headers = _client(settings, runtime)
         with client:
+            assert client.get("/api/admin/session", headers=headers).status_code == 200
             sid = client.post("/sessions", json={"personal": True}).json()["session_id"]
             assert (
                 client.post(
@@ -190,6 +191,7 @@ async def test_plain_directory_rebinds_on_idle(tmp_path: Path) -> None:
     try:
         client, headers = _client(settings, runtime)
         with client:
+            assert client.get("/api/admin/session", headers=headers).status_code == 200
             sid = client.post("/sessions", json={"personal": True}).json()["session_id"]
             assert (
                 client.post(
@@ -312,8 +314,10 @@ async def test_tree_and_file_view_target_specified_workspace(tmp_path: Path) -> 
     settings = _settings(a, b, tmp_path)
     runtime = await _runtime(settings)
     try:
-        client, _headers = _client(settings, runtime)
+        client, headers = _client(settings, runtime)
         with client:
+            assert client.get("/workspace/tree").status_code == 403
+            assert client.get("/api/admin/session", headers=headers).status_code == 200
             assert runtime.execution.workspace.root == a
             tree = client.get("/workspace/tree", params={"root": str(b)})
             assert tree.status_code == 200, tree.text

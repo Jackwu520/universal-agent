@@ -15,10 +15,12 @@ from fastapi import APIRouter, HTTPException, Request
 from fastapi.responses import StreamingResponse
 from pydantic import BaseModel, Field
 
+from universal_agent.interfaces.api.auth import ObjectAccess
 from universal_agent.interfaces.api.common import sse_frame
 from universal_agent.interfaces.api.product_support import ApiDeps
 from universal_agent.notification.adapters import EVENT_NOTIFICATION
 from universal_agent.notification.contracts import NoticeAction, NoticePriority
+from universal_agent.notification.service import NotificationService
 from universal_agent.notification.store import NotificationPreferences
 
 
@@ -48,17 +50,25 @@ def register_notification_routes(api: Any, deps: ApiDeps, admin_dependencies: li
     """把通知业务路由挂到 FastAPI 应用；依赖通过 ApiDeps 注入，避免循环 import。"""
     router = APIRouter()
     get_runtime = deps.get_runtime
+    objects = ObjectAccess(get_runtime)
 
-    def _notifier() -> Any:
+    def _notifier() -> NotificationService:
         notifier = getattr(get_runtime(), "notifications", None)
         if notifier is None:
             raise HTTPException(status_code=503, detail="notification service unavailable")
-        return notifier
+        return cast(NotificationService, notifier)
+
+    def _visible_note(request: Request, note_id: str) -> Any:
+        note = _notifier().get_notification(note_id)
+        if note is None or not objects.notification_visible(request, note):
+            raise HTTPException(status_code=404, detail="notification not found")
+        return note
 
     # —— 固定路径先注册（顺序是契约的一部分） ——
 
     @router.get("/notifications")
     async def list_notifications(
+        request: Request,
         source: str | None = None,
         type: str | None = None,
         priority_min: int | None = None,
@@ -66,7 +76,9 @@ def register_notification_routes(api: Any, deps: ApiDeps, admin_dependencies: li
         """查询通知历史（多端可同步查询同一份持久化状态）。"""
         pmin = NoticePriority(priority_min) if priority_min is not None else None
         notes = _notifier().list_notifications(source=source, type_=type, priority_min=pmin)
-        return [n.model_dump(mode="json") for n in notes]
+        return [
+            n.model_dump(mode="json") for n in notes if objects.notification_visible(request, n)
+        ]
 
     @router.get("/notifications/stream")
     async def notification_stream(request: Request) -> StreamingResponse:
@@ -74,27 +86,32 @@ def register_notification_routes(api: Any, deps: ApiDeps, admin_dependencies: li
         rt = get_runtime()
 
         async def generator() -> AsyncIterator[bytes]:
-            queue: asyncio.Queue[str] = asyncio.Queue()
+            queue: asyncio.Queue[Any] = asyncio.Queue()
 
             async def forward(payload_: Any) -> None:
-                data = (
-                    payload_.model_dump(mode="json")
-                    if isinstance(payload_, BaseModel)
-                    else payload_
-                )
-                await queue.put(sse_frame(EVENT_NOTIFICATION, data))
+                await queue.put(payload_)
 
             unsubscribe = rt.notice_bus.on(EVENT_NOTIFICATION, forward)
             try:
                 while True:
                     try:
-                        chunk = await asyncio.wait_for(queue.get(), timeout=5.0)
+                        payload = await asyncio.wait_for(queue.get(), timeout=5.0)
                     except TimeoutError:
                         if await request.is_disconnected():
                             break
                         yield b": keepalive\n\n"
                         continue
-                    yield chunk.encode("utf-8")
+                    if not getattr(request.state, "ua_control", False):
+                        note_id = getattr(payload, "note_id", None)
+                        note = _notifier().get_notification(note_id) if note_id else None
+                        if note is None or not objects.notification_visible(request, note):
+                            continue
+                    data = (
+                        payload.model_dump(mode="json")
+                        if isinstance(payload, BaseModel)
+                        else payload
+                    )
+                    yield sse_frame(EVENT_NOTIFICATION, data).encode("utf-8")
             finally:
                 unsubscribe()
 
@@ -121,7 +138,7 @@ def register_notification_routes(api: Any, deps: ApiDeps, admin_dependencies: li
     @router.post("/notifications/tick", dependencies=admin_dependencies)
     async def notification_tick() -> dict[str, int]:
         """手动触发一次通知维护（正常由既有 UnifiedScheduler 周期调用）。"""
-        return cast(dict[str, int], await _notifier().tick())
+        return await _notifier().tick()
 
     @router.post("/notifications/channels/{name}/toggle", dependencies=admin_dependencies)
     async def toggle_notification_channel(name: str, enabled: bool = True) -> dict[str, bool]:
@@ -134,31 +151,36 @@ def register_notification_routes(api: Any, deps: ApiDeps, admin_dependencies: li
 
     @router.post("/notifications/{note_id}/feedback")
     async def notification_feedback(
-        note_id: str, payload: NoticeFeedbackRequest
+        note_id: str, payload: NoticeFeedbackRequest, request: Request
     ) -> dict[str, bool]:
         """用户反馈/交互动作：只记录意图，业务变更回原系统执行，不绕过权限。"""
         try:
             action = NoticeAction(payload.action)
         except ValueError as exc:
             raise HTTPException(status_code=400, detail="invalid notice action") from exc
-        ok = _notifier().feedback(note_id, action, payload.payload)
+        _visible_note(request, note_id)
+        try:
+            ok = _notifier().feedback(note_id, action, payload.payload)
+        except OSError as exc:
+            raise HTTPException(status_code=503, detail="通知状态保存失败，请刷新后核对") from exc
         if not ok:
             raise HTTPException(status_code=404, detail="notification not found or no-op")
         return {"ok": True}
 
     @router.post("/notifications/{note_id}/resend", dependencies=admin_dependencies)
-    async def notification_resend(note_id: str) -> dict[str, bool]:
+    async def notification_resend(note_id: str, request: Request) -> dict[str, bool]:
         """手动重发失败通知（管理操作）。"""
+        # 控制面保留原有 409 契约，设备端不可见与不存在统一返回 404。
+        if not getattr(request.state, "ua_control", False):
+            _visible_note(request, note_id)
         ok = await _notifier().retry_failed(note_id)
         if not ok:
             raise HTTPException(status_code=409, detail="notification not resendable")
         return {"ok": True}
 
     @router.get("/notifications/{note_id}")
-    async def get_notification(note_id: str) -> dict[str, Any]:
-        note = _notifier().get_notification(note_id)
-        if note is None:
-            raise HTTPException(status_code=404, detail="notification not found")
+    async def get_notification(note_id: str, request: Request) -> dict[str, Any]:
+        note = _visible_note(request, note_id)
         return cast(dict[str, Any], note.model_dump(mode="json"))
 
     api.include_router(router)

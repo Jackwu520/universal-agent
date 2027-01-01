@@ -154,6 +154,11 @@ class SteeringInbox:
             return len(self._step)
         return len(self._turn) + len(self._step)
 
+    def discard_scheduled(self, item: InboxItem) -> None:
+        """写日志失败可能将本条退回；只移除已认领的外部输入，不能搭下次前台轮。"""
+        if item.source == "schedule" and item.kind is InboxKind.NEXT_TURN and item in self._turn:
+            self._turn.remove(item)
+
     def peek(self, kind: InboxKind = InboxKind.NEXT_TURN) -> str | None:
         queue = self._step if kind is InboxKind.NEXT_STEP else self._turn
         return queue[0].text if queue else None

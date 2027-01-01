@@ -6,6 +6,7 @@ import asyncio
 import os
 from pathlib import Path
 
+import pytest
 from pydantic import BaseModel, Field
 
 from universal_agent.bootstrap.application import build_default_tools
@@ -16,6 +17,7 @@ from universal_agent.kernel.cancel import (
 )
 from universal_agent.kernel.clock import SystemClock
 from universal_agent.kernel.errors import ErrorCode
+from universal_agent.kernel.execution import ToolExecution
 from universal_agent.model.types import ToolCallBlock
 from universal_agent.security.permission import (
     ApprovalOutcome,
@@ -341,6 +343,96 @@ async def test_shell_cancel(tmp_path: Path) -> None:
         assert exc.cause is CancelCause.USER
     else:  # pragma: no cover - 没被取消就是 bug
         raise AssertionError("shell was not cancelled")
+
+
+@pytest.mark.parametrize("approved", [False, True])
+async def test_stop_in_ask_preserves_decision_and_does_not_admit_following_tools(
+    approved: bool,
+) -> None:
+    token = CancelToken()
+    trace, decisions, admissions = [], [], []
+
+    class Args(BaseModel):
+        pass
+
+    class Stop:
+        async def approve(self, request: ApprovalRequest) -> ApprovalOutcome:
+            assert request.tool == "ask"
+            token.cancel(CancelCause.USER)
+            return ApprovalOutcome(approved=approved)
+
+    async def decided(_request, outcome):
+        decisions.append(outcome.approved)
+
+    async def admit(_decision, name, _args, _danger, recheck):
+        assert recheck() is None
+        admissions.append(name)
+        return None
+
+    def tool(name: str) -> ToolDefinition:
+        async def handler(_ctx, _args):
+            trace.append(name)
+            return ToolOutcome(content=name)
+
+        return ToolDefinition(name=name, description=name, args_model=Args, handler=handler)
+
+    registry = ToolRegistry()
+    registry.extend([tool(name) for name in ("first", "ask", "last")])
+    policy = Policy(mode=PermissionMode.ALLOW, rules=(Rule(tool="ask", decision=DecisionKind.ASK),))
+    executor = ToolExecutor(
+        registry, policy, approver=Stop(), on_decided=decided, admission_finalizer=admit
+    )
+    runs = await executor.run_batch([call("first"), call("ask"), call("last")], ctx(token))
+    assert trace == admissions == ["first"] and decisions == [approved]
+    assert [r.execution for r in runs] == [
+        ToolExecution.EXECUTED,
+        ToolExecution.NOT_EXECUTED,
+        ToolExecution.NOT_EXECUTED,
+    ]
+    assert runs[0].outcome.content == "first" and all(r.outcome.is_error for r in runs[1:])
+
+
+@pytest.mark.parametrize("in_handler", [False, True])
+async def test_batch_stop_keeps_admission_and_execution_distinct(in_handler: bool) -> None:
+    token = CancelToken()
+    entered, release = asyncio.Event(), asyncio.Event()
+    handlers, admissions = [], []
+
+    class Args(BaseModel):
+        pass
+
+    async def finalizer(_decision, name, _args, _danger, recheck):
+        if not in_handler:
+            entered.set()
+            await release.wait()
+        if recheck() is None:
+            admissions.append(name)
+        return None
+
+    async def handler(_ctx, _args):
+        handlers.append("started")
+        entered.set()
+        await asyncio.Event().wait()
+        return ToolOutcome(content="unexpected")
+
+    registry = ToolRegistry()
+    registry.extend(
+        [
+            ToolDefinition(name=name, description=name, args_model=Args, handler=handler)
+            for name in ("one", "two")
+        ]
+    )
+    executor = ToolExecutor(
+        registry, Policy(mode=PermissionMode.ALLOW), admission_finalizer=finalizer
+    )
+    batch = asyncio.create_task(executor.run_batch([call("one"), call("two")], ctx(token)))
+    await asyncio.wait_for(entered.wait(), 2)
+    token.cancel(CancelCause.USER)
+    release.set()
+    first, second = await asyncio.wait_for(batch, 2)
+    assert len(handlers) == len(admissions) == int(in_handler)
+    assert first.execution is (ToolExecution.PARTIAL if in_handler else ToolExecution.NOT_EXECUTED)
+    assert second.execution is ToolExecution.NOT_EXECUTED and second.outcome.is_error
 
 
 async def test_tool_exception_becomes_result(tmp_path: Path) -> None:

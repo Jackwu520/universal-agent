@@ -1,6 +1,7 @@
 import { useEffect, useRef, useState } from 'react'
 
 import { streamNotices } from '../core/api/stream'
+import { ApiError, requestAuthCheck } from '../core/api/request'
 import type { StreamFrame } from '../core/contracts/types'
 
 export type NoticesState = 'connecting' | 'live' | 'offline'
@@ -18,8 +19,10 @@ export function useNotices({
 }: {
   onFrame: (frame: StreamFrame) => void
   onReconnect?: () => void
-}): { state: NoticesState; lastError: string | null } {
+}): { state: NoticesState; lastError: string | null; label: string } {
   const [state, setState] = useState<NoticesState>('connecting')
+  const [serverError, setServerError] = useState(false)
+  const [offline, setOffline] = useState(() => navigator.onLine === false)
   const [lastError, setLastError] = useState<string | null>(null)
   const frameRef = useRef(onFrame)
   const reconnectRef = useRef(onReconnect)
@@ -60,6 +63,7 @@ export function useNotices({
             everConnected = true
             delay = 1000
             setState('live')
+            setServerError(false)
             setLastError(null)
             if (wasReconnect) reconnectRef.current?.()
           },
@@ -67,12 +71,14 @@ export function useNotices({
         })
         // 流自然结束（服务端重启/网络断开）：按断开处理并重连。
         if (!stopped) {
+          requestAuthCheck()
           setLastError('通知连接已断开，正在重连…')
           schedule()
         }
       } catch (err) {
         if (stopped) return
         if ((err as { name?: string })?.name === 'AbortError') return
+        setServerError(err instanceof ApiError && err.status >= 500)
         setLastError(err instanceof Error ? err.message : String(err))
         schedule()
       }
@@ -80,6 +86,7 @@ export function useNotices({
 
     const onOnline = () => {
       if (stopped) return
+      setOffline(false)
       if (timer !== null) {
         window.clearTimeout(timer)
         timer = null
@@ -89,15 +96,20 @@ export function useNotices({
       void connect()
     }
     window.addEventListener('online', onOnline)
+    const onOffline = () => { setOffline(true); setState('offline') }
+    window.addEventListener('offline', onOffline)
 
     void connect()
     return () => {
       stopped = true
       window.removeEventListener('online', onOnline)
+      window.removeEventListener('offline', onOffline)
       if (timer !== null) window.clearTimeout(timer)
       controller?.abort()
     }
   }, [])
 
-  return { state, lastError }
+  const label = offline ? '已离线' : state === 'live' ? '在线' : serverError ? '服务异常'
+    : state === 'connecting' ? '连接中' : '正在重连'
+  return { state, lastError, label }
 }

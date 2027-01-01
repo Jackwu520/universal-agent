@@ -316,6 +316,121 @@ async def test_feedback_states_independent_of_delivery(tmp_path: Path) -> None:
 
 
 @pytest.mark.asyncio
+async def test_read_during_delivery_survives_late_channel_and_restart(tmp_path: Path) -> None:
+    svc, _ = _svc(tmp_path)
+    waiting = asyncio.Event()
+    release = asyncio.Event()
+
+    class SlowChannel(FakeChannel):
+        async def deliver(self, notification: Any, content: str) -> DeliveryOutcome:
+            waiting.set()
+            await release.wait()
+            return await super().deliver(notification, content)
+
+    svc.register_channel(SlowChannel("inapp", supports_confirm=True))
+    sending = asyncio.create_task(svc.raise_notice(_req(channels=["inapp"])))
+    try:
+        await asyncio.wait_for(waiting.wait(), timeout=2)
+        note = svc.list_notifications()[0]
+        assert note.delivery is DeliveryState.PENDING
+        assert svc.feedback(note.id, NoticeAction.MARK_READ)
+    finally:
+        release.set()
+        await sending
+    saved = NotificationStore(tmp_path).get(note.id)
+    assert saved and saved.feedback.read and saved.feedback.read_at
+    assert saved.delivery is DeliveryState.DELIVERED
+    assert saved.feedback.approved is None and len(saved.attempts) == 1
+
+
+@pytest.mark.asyncio
+@pytest.mark.parametrize("kind", ["retry", "snooze"])
+async def test_batch_delivery_rechecks_read_delete_and_reschedule(
+    tmp_path: Path, kind: str
+) -> None:
+    waiting, release = asyncio.Event(), asyncio.Event()
+
+    class DelayedChannel(FakeChannel):
+        async def deliver(self, notification: Any, content: str) -> DeliveryOutcome:
+            waiting.set()
+            await release.wait()
+            return await super().deliver(notification, content)
+
+    svc, store = _svc(tmp_path)
+    svc.register_channel(FakeChannel("inapp", supports_confirm=True))
+    for i in range(4):
+        note = await svc.raise_notice(_req(task_id=f"t{i}", channels=["inapp"]))
+        assert note is not None
+        if kind == "retry":
+            store.update(
+                note.model_copy(
+                    update={
+                        "delivery": DeliveryState.FAILED,
+                        "next_retry_at": datetime.now(UTC) - timedelta(minutes=1),
+                    }
+                )
+            )
+        else:
+            assert svc.feedback(note.id, NoticeAction.SNOOZE, {"seconds": -1})
+
+    first, read, deleted, later = store.list_all()
+    channel = DelayedChannel("inapp", supports_confirm=True)
+    svc.register_channel(channel)
+    process = svc.process_retries if kind == "retry" else svc.process_snoozes
+    running = asyncio.create_task(process())
+    try:
+        await asyncio.wait_for(waiting.wait(), timeout=2)
+        assert svc.feedback(read.id, NoticeAction.MARK_READ)
+        assert svc.feedback(deleted.id, NoticeAction.DELETE)
+        if kind == "retry":
+            store.update(
+                later.model_copy(update={"next_retry_at": datetime.now(UTC) + timedelta(hours=1)})
+            )
+        else:
+            assert svc.feedback(later.id, NoticeAction.SNOOZE, {"seconds": 3600})
+    finally:
+        release.set()
+    assert await running == {"processed": 2}
+    assert [item[0] for item in channel.calls] == [first.id, read.id]
+    restored = NotificationStore(tmp_path)
+    assert restored.get(deleted.id) is None
+    saved = restored.get(read.id)
+    assert saved is not None and saved.feedback.read and saved.delivery is DeliveryState.DELIVERED
+    postponed = restored.get(later.id)
+    assert postponed is not None
+    due = postponed.next_retry_at if kind == "retry" else postponed.feedback.snoozed_until
+    assert due is not None and due > datetime.now(UTC)
+    assert not restored.retry_due() and not restored.snoozed_due()
+
+
+@pytest.mark.asyncio
+async def test_notification_failed_writes_leave_no_phantom_state(
+    tmp_path: Path, monkeypatch: pytest.MonkeyPatch
+) -> None:
+    svc, store = _svc(tmp_path)
+    svc.register_channel(FakeChannel("inapp"))
+    first = await svc.raise_notice(_req(channels=["inapp"]))
+    assert first is not None
+    second = _req(channels=["inapp"], discriminator="retry-after-io")
+
+    def fail(*args: Any, **kwargs: Any) -> None:
+        raise OSError("fixture: storage unavailable")
+
+    with monkeypatch.context() as fault:
+        fault.setattr("universal_agent.notification.store._atomic_write_text", fail)
+        with pytest.raises(OSError):
+            svc.feedback(first.id, NoticeAction.MARK_READ)
+        with pytest.raises(OSError):
+            store.delete(first.id)
+        with pytest.raises(OSError):
+            await svc.raise_notice(second)
+        assert store.get_by_dedupe(first.dedupe_key) == first
+        assert store.list_all() == NotificationStore(tmp_path).list_all() == [first]
+    assert await svc.raise_notice(second) is not None
+    assert len(NotificationStore(tmp_path).list_all()) == 2
+
+
+@pytest.mark.asyncio
 async def test_sensitive_content_masked_for_untrusted_channel(tmp_path: Path) -> None:
     svc, store = _svc(tmp_path)
     ch = FakeChannel("third_party")
@@ -548,6 +663,18 @@ async def test_same_topic_aggregates_without_duplicate_notification(tmp_path: Pa
     stored = svc.get_notification(first.id)
     assert stored.aggregated_count == 2
     assert "已聚合 2 条" in stored.body
+    assert (
+        await svc.raise_notice(
+            _req(
+                session_id="other",
+                title="其他对象的标题",
+                channels=["inapp"],
+                attention={"status": "emitted", "cooldown_key": "topic:heartbeat"},
+            )
+        )
+        is None
+    )
+    assert svc.get_notification(first.id) == stored
 
 
 @pytest.mark.asyncio
@@ -615,6 +742,42 @@ async def test_mark_unread_and_delete_and_cross_endpoint_sync(tmp_path: Path) ->
     assert svc.feedback(note.id, NoticeAction.DELETE) is True
     assert svc.get_notification(note.id) is None
     assert NotificationStore(tmp_path).get(note.id) is None
+
+
+@pytest.mark.asyncio
+@pytest.mark.parametrize("restart", [False, True])
+@pytest.mark.parametrize("scan_disabled", [False, True])
+async def test_snoozed_pending_notice_after_channel_reenabled(
+    tmp_path: Path, restart: bool, scan_disabled: bool
+) -> None:
+    channel = FakeChannel("plugin_x", supports_confirm=True)
+    svc, _ = _svc(tmp_path)
+    svc.register_channel(channel)
+    assert svc.enable_channel(channel.name, False)
+    note = await svc.raise_notice(_req(channels=[channel.name]))
+    assert note is not None and note.delivery is DeliveryState.PENDING and not channel.calls
+    assert svc.feedback(note.id, NoticeAction.MARK_READ)
+    assert svc.feedback(note.id, NoticeAction.SNOOZE, {"seconds": -1})
+    if scan_disabled:
+        assert (await svc.tick())["snoozes"] == 0
+        assert (await svc.recover())["snooze_processed"] == 0
+        deferred = NotificationStore(tmp_path).get(note.id)
+        assert deferred is not None and deferred.feedback.snoozed_until is not None
+        assert not channel.calls
+    assert svc.enable_channel(channel.name, True)
+    if restart:
+        svc, _ = _svc(tmp_path)
+        svc.register_channel(channel)
+        await svc.recover()
+    else:
+        assert (await svc.tick())["snoozes"] == 1
+    assert (await svc.tick())["snoozes"] == 0
+    svc, _ = _svc(tmp_path)
+    svc.register_channel(channel)
+    await svc.recover()
+    assert len(channel.calls) == 1
+    stored = NotificationStore(tmp_path).get(note.id)
+    assert stored is not None and stored.feedback.read and stored.feedback.snoozed_until is None
 
 
 @pytest.mark.asyncio

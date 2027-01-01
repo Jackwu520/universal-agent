@@ -1,4 +1,4 @@
-import { render, screen, waitFor, within } from '@testing-library/react'
+import { fireEvent, render, screen, waitFor, within } from '@testing-library/react'
 import userEvent from '@testing-library/user-event'
 import { beforeEach, describe, expect, it, vi } from 'vitest'
 
@@ -71,6 +71,7 @@ vi.mock('../src/core/api/client', () => ({
   errorText: (err: unknown) => (err instanceof Error ? err.message : String(err)),
   isFeatureUnavailable: (err: unknown) =>
     err instanceof mocks.ApiError && err.status === 503 && err.code === 'FEATURE_UNAVAILABLE',
+  isEndpointUnavailable: (err: unknown) => err instanceof mocks.ApiError && err.status === 404,
   // 诊断面板用到的工具态只读辅助（与真实模块同一口径：缺字段显示 unknown）
   TOOL_STATE_KEYS: ['installed', 'allowed', 'started', 'discoverable', 'declared', 'invoked'],
   TOOL_STATE_LABELS: {
@@ -100,6 +101,7 @@ vi.mock('../src/core/api/client', () => ({
 
 import { DiagnosticsPanel } from '../src/features/ops/DiagnosticsPanel'
 import { OpsCenter } from '../src/features/ops/OpsCenter'
+import { SchedulePanel } from '../src/features/ops/SchedulePanel'
 
 const MAIN_RUNTIME: RuntimeInfo = {
   backend: 'main',
@@ -272,6 +274,149 @@ describe('OpsCenter（统一操作台）', () => {
     expect(mocks.api.schedules).not.toHaveBeenCalled()
     expect(mocks.api.heartbeatStatus).not.toHaveBeenCalled()
     expect(mocks.api.proactiveStatus).not.toHaveBeenCalled()
+  })
+
+  it('按计划时区展示，历史接口失败不丢卡片，也不把仅排队或旧记录当执行成功', async () => {
+    mocks.api.runtimeInfo.mockResolvedValue({ ...MAIN_RUNTIME, features: { ...MAIN_RUNTIME.features, scheduler: true } })
+    mocks.api.triggers.mockRejectedValue(new Error('离线'))
+    mocks.api.schedules.mockResolvedValue({ items: [
+      { id: 's1', kind: 'schedule', execution_bound: true, payload: { name: '定时报表' }, status: 'active', timezone: 'Asia/Shanghai',
+        next_fire_at: '2026-12-18T01:15:00Z', missed_policy: 'catch_up', catch_up_limit: 3,
+        last_trigger: { id: 'r', delivery: 'unconfirmed', status: 'pending' } },
+      { id: 's2', kind: 'schedule', execution_bound: true, payload: { name: '另一项' }, status: 'paused', timezone: 'UTC',
+        next_fire_at: '2026-12-18T12:00:00Z', missed_policy: 'skip', missed_grace_seconds: 15,
+        last_trigger: { id: 'q', status: 'processed', detail: 'prompt_queued' } },
+      { id: 's3', kind: 'schedule', status: 'completed', history_unavailable: true, last_trigger: null },
+    ], total: 3 })
+    render(<SchedulePanel />)
+    const region = await screen.findByRole('region', { name: '调度' })
+    expect(await within(region).findByText('定时报表')).toBeInTheDocument()
+    expect(within(region).getByText(/Asia\/Shanghai · 下次 .*09:15:00/)).toBeInTheDocument()
+    expect(within(region).getByText(/按顺序补跑最近 3 次/)).toBeInTheDocument()
+    expect(within(region).getByText(/已认领，结果待核实，不自动重投/)).toBeInTheDocument()
+    expect(within(region).getByText(/UTC · 已暂停，恢复后/)).toBeInTheDocument()
+    expect(within(region).getByText(/延迟超过 15 秒则跳过/)).toBeInTheDocument()
+    expect(within(region).getByText(/仅已排队，执行结果未知/)).toBeInTheDocument()
+    expect(within(region).getByText(/上次回执不可用/)).toBeInTheDocument()
+    expect(screen.getByText(/调度历史暂不可用：离线/)).toBeInTheDocument()
+  })
+
+  it('定时计划显示待批实例、部分失败与无执行根的历史计划，不提供假恢复', async () => {
+    mocks.api.runtimeInfo.mockResolvedValue({ ...MAIN_RUNTIME, features: { ...MAIN_RUNTIME.features, scheduler: true } })
+    mocks.api.triggers.mockResolvedValue({ items: [
+      { id: 'fire-01', status: 'pending', delivery: 'waiting_approval', fired_at: '2026-06-01T00:00:00Z' },
+    ] })
+    mocks.api.schedules.mockResolvedValue({ items: [
+      { id: 'bound', kind: 'schedule', status: 'active', execution_bound: true,
+        last_trigger: { id: 'fire-01', status: 'pending', delivery: 'waiting_approval', delivery_session_id: 's-output' } },
+      { id: 'legacy', kind: 'schedule', status: 'paused', execution_bound: false, payload: { name: '旧计划' } },
+      { id: 'unknown', kind: 'schedule', status: 'paused', payload: { name: '旧服务计划' } },
+      { id: 'partial', kind: 'schedule', status: 'completed',
+        last_trigger: { id: 'fire-02', status: 'failed', delivery: 'settled', detail: 'turn_tools_failed' } },
+    ], total: 4 })
+    render(<SchedulePanel />)
+    const region = within(await screen.findByRole('region', { name: '调度' }))
+    expect(await region.findByText(/等待本次审批.*fire-01/)).toBeInTheDocument()
+    const recent = within(await screen.findByRole('region', { name: '最近发生' }))
+    expect(recent.getByText(/等待本次审批.*fire-01/)).toBeInTheDocument()
+    expect(region.getByText(/不沿用会话授权/)).toBeInTheDocument()
+    expect(region.getByText(/有工具未成功/)).toBeInTheDocument()
+    const legacy = within(region.getByText('旧计划').closest('article')!)
+    expect(legacy.getByText(/执行目录未绑定/)).toBeInTheDocument()
+    expect(legacy.getByRole('button', { name: '恢复' })).toBeDisabled()
+    expect(legacy.getByRole('button', { name: '取消' })).toBeEnabled()
+    const old = within(region.getByText('旧服务计划').closest('article')!)
+    expect(old.getByText(/旧服务未提供目录绑定/)).toBeInTheDocument()
+    expect(old.getByText(/已暂停，请检查服务版本/)).toBeInTheDocument()
+    const resume = old.getByRole('button', { name: '恢复' })
+    expect(resume).toBeDisabled()
+    await userEvent.setup().click(resume)
+    expect(mocks.api.scheduleAction).not.toHaveBeenCalled()
+  })
+
+  it('暂停响应丢失只回查一次，不重发；失权撤下旧计划', async () => {
+    const user = userEvent.setup()
+    mocks.api.runtimeInfo.mockResolvedValue({ ...MAIN_RUNTIME, features: { ...MAIN_RUNTIME.features, scheduler: true } })
+    mocks.api.triggers.mockResolvedValue({ items: [] })
+    const plan = { id: 'p', kind: 'schedule', execution_bound: true, payload: { name: '日报' }, status: 'active',
+      last_trigger: { id: 't', status: 'processed', detail: 'turn_completed' } }
+    mocks.api.schedules.mockResolvedValueOnce({ items: [plan] }).mockResolvedValue({ items: [{ ...plan, status: 'paused' }] })
+    mocks.api.scheduleAction.mockRejectedValue(new Error('回执丢失'))
+    render(<SchedulePanel />)
+    await screen.findByText('日报')
+    const region = within(screen.getByRole('region', { name: '调度' }))
+    await user.click(region.getByRole('button', { name: '暂停' }))
+    await waitFor(() => expect(region.getByRole('button', { name: '恢复' })).toBeEnabled())
+    expect(screen.getByText(/操作未确认/)).toBeInTheDocument()
+    expect(region.getByText(/会话轮次已完成/)).toBeInTheDocument()
+    expect(mocks.api.scheduleAction).toHaveBeenCalledTimes(1)
+    expect(mocks.api.schedules).toHaveBeenCalledTimes(2)
+    mocks.api.schedules.mockRejectedValue(new mocks.ApiError(403, '设备已撤销'))
+    mocks.api.triggers.mockReturnValueOnce(new Promise(() => {}))
+    await user.click(screen.getByRole('button', { name: '刷新自动化' }))
+    await waitFor(() => expect(screen.queryByText('日报')).not.toBeInTheDocument())
+    expect(mocks.api.scheduleAction).toHaveBeenCalledTimes(1)
+  })
+
+  it('runtime 接口缺失仍展示独立提醒', async () => {
+    mocks.api.runtimeInfo.mockRejectedValue(new mocks.ApiError(404, '旧服务'))
+    render(<SchedulePanel />)
+    expect(await screen.findByText('每晚复盘')).toBeInTheDocument()
+    expect(mocks.api.schedules).not.toHaveBeenCalled()
+  })
+
+  it('错号回执不报成功，复查期间筛选和重复写保持锁定', async () => {
+    const user = userEvent.setup()
+    mocks.api.runtimeInfo.mockResolvedValue({ ...MAIN_RUNTIME, features: { ...MAIN_RUNTIME.features, scheduler: true } })
+    mocks.api.triggers.mockResolvedValue({ items: [] })
+    const plan = { id: 'p', execution_bound: true, payload: { name: '待核对' }, status: 'active' }
+    let finish!: (result: unknown) => void
+    mocks.api.schedules.mockResolvedValueOnce({ items: [plan] }).mockReturnValueOnce(new Promise(resolve => { finish = resolve }))
+    mocks.api.scheduleAction.mockResolvedValueOnce({ schedule: { id: 'other', status: 'paused' } })
+    render(<SchedulePanel />)
+    await screen.findByText('待核对')
+    const region = within(screen.getByRole('region', { name: '调度' }))
+    await user.click(region.getByRole('button', { name: '暂停' }))
+    expect(await screen.findByText(/调度编号或状态与回执不符/)).toBeInTheDocument()
+    expect(screen.queryByText('调度已暂停')).toBeNull()
+    expect(region.getByRole('button', { name: '暂停' })).toBeDisabled()
+    expect(screen.getByLabelText('显示已完成')).toBeDisabled()
+    finish({ items: [{ ...plan, status: 'paused' }] })
+    await waitFor(() => expect(region.getByRole('button', { name: '恢复' })).toBeEnabled())
+    expect(mocks.api.scheduleAction).toHaveBeenCalledTimes(1)
+  })
+
+  it('焦点和页面恢复同时刷新时合并在途读取，不能吞掉拒权', async () => {
+    mocks.api.runtimeInfo.mockResolvedValue({ ...MAIN_RUNTIME, features: { ...MAIN_RUNTIME.features, scheduler: true } })
+    mocks.api.triggers.mockResolvedValue({ items: [] })
+    let denied!: (reason: unknown) => void
+    mocks.api.schedules.mockResolvedValueOnce({ items: [{ id: 'p', payload: { name: '需授权' } }] })
+      .mockReturnValueOnce(new Promise((_, reject) => { denied = reject }))
+      .mockReturnValue(new Promise(() => {}))
+    render(<SchedulePanel />)
+    await screen.findByText('需授权')
+    fireEvent.focus(window)
+    await waitFor(() => expect(mocks.api.schedules).toHaveBeenCalledTimes(2))
+    fireEvent(window, new Event('focus'))
+    denied(new mocks.ApiError(403, '授权已撤销'))
+    expect(await screen.findByText('授权已撤销')).toBeInTheDocument()
+    expect(screen.queryByText('需授权')).toBeNull()
+    expect(mocks.api.schedules).toHaveBeenCalledTimes(2)
+  })
+
+  it('调度对象不可见时先撤卡，核对读取悬挂也不再展示旧名称', async () => {
+    const user = userEvent.setup()
+    mocks.api.runtimeInfo.mockResolvedValue({ ...MAIN_RUNTIME, features: { ...MAIN_RUNTIME.features, scheduler: true } })
+    mocks.api.triggers.mockResolvedValue({ items: [] })
+    mocks.api.schedules.mockResolvedValueOnce({ items: [{ id: 'p', status: 'active', payload: { name: '可撤销' } }] })
+      .mockReturnValue(new Promise(() => {}))
+    mocks.api.scheduleAction.mockRejectedValueOnce(new mocks.ApiError(404, '对象已不可见', { code: 'schedule_not_found' }))
+    render(<SchedulePanel />)
+    await screen.findByText('可撤销')
+    await user.click(within(screen.getByRole('region', { name: '调度' })).getByRole('button', { name: '暂停' }))
+    expect(await screen.findByText(/对象已不可见/)).toBeInTheDocument()
+    expect(screen.queryByText('可撤销')).toBeNull()
+    expect(mocks.api.scheduleAction).toHaveBeenCalledTimes(1)
   })
 
   it('后台作业：显示只读执行注册表与 JobManager 未装配的如实说明', async () => {

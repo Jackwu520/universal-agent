@@ -1,6 +1,6 @@
 import { useCallback, useEffect, useRef, useState } from 'react'
 
-import { api, errorText } from '../../core/api/client'
+import { api, errorText, toApiError } from '../../core/api/client'
 import type {
   LlmContextEvent,
   LlmContextEvents,
@@ -195,7 +195,7 @@ export function TracePanel({ currentId }: { currentId: string | null }) {
     try {
       const query = currentId ? `?session_id=${encodeURIComponent(currentId)}` : ''
       const response = await fetch(`/llm-trace/export${query}`)
-      if (!response.ok) throw new Error(`导出失败：HTTP ${response.status}`)
+      if (!response.ok) throw await toApiError(response)
       const blob = await response.blob()
       const url = URL.createObjectURL(blob)
       const link = document.createElement('a')
@@ -214,6 +214,7 @@ export function TracePanel({ currentId }: { currentId: string | null }) {
       const response = await fetch(
         `/llm-trace/requests/${encodeURIComponent(selected.request_id)}/raw`,
       )
+      if (!response.ok) throw await toApiError(response)
       const text = await response.text()
       const ok = await copyText(text)
       if (!ok) setError('写入剪贴板失败')

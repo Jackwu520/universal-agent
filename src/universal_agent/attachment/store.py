@@ -19,6 +19,7 @@
 
 from __future__ import annotations
 
+import hashlib
 from dataclasses import dataclass
 from pathlib import Path
 
@@ -133,6 +134,18 @@ class StoredAttachment:
     text_path: str | None
     extracted: bool
     preview: str | None
+    text_sha256: str | None = None
+
+
+@dataclass(frozen=True, slots=True)
+class VerifiedAttachment:
+    primary: Path
+    raw: bytes
+    kind: AttachmentKind
+    media_type: str
+    inline: bool
+    workspace_path: str
+    text_path: str | None
 
 
 def classify(name: str, mime: str | None) -> AttachmentKind | None:
@@ -220,6 +233,62 @@ class ChatAttachmentStore:
         """落盘根目录的绝对路径（供 API 层按 id 重新定位文件）。"""
         return self._root
 
+    def _read(self, file: Path) -> bytes:
+        if file.parent != self.root or file.resolve(strict=True) != file or not file.is_file():
+            raise ValueError("附件位置无效")
+        with file.open("rb") as stream:
+            raw = stream.read(self._max_bytes + 1)
+        if len(raw) > self._max_bytes:
+            raise ValueError("附件超过限制")
+        return raw
+
+    def verify(
+        self,
+        aid: str,
+        *,
+        suffixes: tuple[str, ...],
+        digest: str | None,
+        text_digest: str | None = None,
+    ) -> VerifiedAttachment:
+        """以会话获准的扩展名为准，不扫描同名旁路或别的会话所用类型。"""
+        original: tuple[Path, bytes, AttachmentKind] | None = None
+        types: set[str] = set()
+        inline = True
+        for suffix in suffixes:
+            file = self.root / f"{aid}{suffix}"
+            kind = classify(file.name, None)
+            if kind is None or kind.ext != suffix:
+                raise ValueError("附件类型无效")
+            try:
+                raw = self._read(file)
+            except FileNotFoundError:
+                continue
+            actual = hashlib.sha256(raw).hexdigest()
+            if actual[:16] != aid.partition("-")[2] or (digest is not None and digest != actual):
+                raise ValueError("附件内容已变化")
+            if original is None:
+                original = file, raw, kind
+            types.add(kind.mime)
+            inline = inline and kind.category == "image"
+        if not original:
+            raise ValueError("缺少附件原件")
+        primary, data, first = original
+        text_path = None
+        if text_digest is not None and first.category == "document":
+            sidecar = self.root / f"{aid}.txt"
+            if hashlib.sha256(self._read(sidecar)).hexdigest() != text_digest:
+                raise ValueError("附件提取文本已变化")
+            text_path = self._relative(sidecar)
+        return VerifiedAttachment(
+            primary,
+            data,
+            first,
+            first.mime if len(types) == 1 else "application/octet-stream",
+            inline,
+            self._relative(primary),
+            text_path,
+        )
+
     def save(self, raw: bytes, name: str, mime: str | None = None) -> StoredAttachment:
         kind = classify(name, mime)
         if kind is None:
@@ -237,12 +306,20 @@ class ChatAttachmentStore:
             )
 
         # 主文件：哈希命名 + 白名单扩展名。父目录断言挡住穿越。
+        expected = f"att-{hashlib.sha256(raw).hexdigest()[:16]}"
+        for suffix in (kind.ext, ".txt"):
+            path = self.root / (expected + suffix)
+            if path.resolve() != path:
+                raise _path_error(path)
         primary, digest = store_content_addressed(
             self._root, raw, prefix="att", suffix=kind.ext, boundary_error=_path_error
         )
+        if self._read(primary) != raw:
+            raise AttachmentError(ActionStatus.FAILED, "原件校验失败，请检查附件存储后重试")
 
         # 文本旁路：文本类读自己，文档类抽一份 .txt，图片无旁路。
         text_path: str | None = None
+        text_sha256: str | None = None
         extracted = False
         preview: str | None = None
         if kind.category == "text":
@@ -256,6 +333,7 @@ class ChatAttachmentStore:
                 self._root, digest, prefix="att", suffix=".txt", boundary_error=_path_error
             )
             atomic_write_bytes(sidecar, text.encode("utf-8"))
+            text_sha256 = hashlib.sha256(text.encode("utf-8")).hexdigest()
             text_path = self._relative(sidecar)
             extracted = True
             preview = text[:400]
@@ -271,6 +349,7 @@ class ChatAttachmentStore:
             text_path=text_path,
             extracted=extracted,
             preview=preview,
+            text_sha256=text_sha256,
         )
 
     def _relative(self, path: Path) -> str:

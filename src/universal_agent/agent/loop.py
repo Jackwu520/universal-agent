@@ -30,7 +30,8 @@ import platform as platform_module
 import re
 import secrets
 import time
-from collections.abc import Callable, Mapping, Sequence
+from collections.abc import Callable, Iterator, Mapping, Sequence
+from contextlib import contextmanager
 from dataclasses import dataclass, replace
 from enum import StrEnum
 from pathlib import Path
@@ -334,6 +335,7 @@ class Agent(AgentSupport):
         self._running = False
         # 这个取消令牌是否已经被某一轮用过。见 `run_turn` 开头的那段判断。
         self._cancel_used = False
+        self._cancel_cutoff: int | None = None
         # 已经入院的 system 文本。从日志恢复而不是从空开始：续接一个已有会话时，
         # 上一条 system 可能只是"差几分钟的前一天"，从空开始会白写一条一模一样的。
         self._admitted_system: str | None = log.last_system_text()
@@ -470,7 +472,14 @@ class Agent(AgentSupport):
         return self._inbox.push(text, kind=InboxKind.NEXT_STEP, source=source, task_id=task_id)
 
     def cancel(self, cause: CancelCause = CancelCause.USER, *, reason: str | None = None) -> None:
+        if not self._cancel.cancelled:
+            self._cancel_cutoff = self._log.next_seq
         self._cancel.cancel(cause, reason=reason)
+
+    @property
+    def cancel_cutoff(self) -> int | None:
+        """首次受理停止时的会话事件边界，不包含其后追加的变更。"""
+        return self._cancel_cutoff
 
     def rebind(
         self,
@@ -608,10 +617,7 @@ class Agent(AgentSupport):
             results.append(result)
         return results
 
-    async def run_turn(self) -> TurnResult | None:
-        items = self._inbox.claim_turn()
-        if not items:
-            return None
+    def _prepare_turn_token(self) -> CancelToken:
         # 取消令牌是一次性的，所以"上一轮被取消"与"这一轮还没开始就被取消"必须分开：
         #
         # - **没用过的令牌被取消** → 照常中止这一轮。父代理取消子代理、宿主关停，
@@ -620,6 +626,26 @@ class Agent(AgentSupport):
         #   常驻 Agent 若沿用旧令牌，现象是"取消过一次，这个会话从此再也跑不动"。
         if self._cancel_used and self._cancel.cancelled:
             self._cancel = CancelToken()
+            self._cancel_used = False
+            self._cancel_cutoff = None
+        return self._cancel
+
+    @contextmanager
+    def turn_checkpoint(self) -> Iterator[CancelToken]:
+        """持锁宿主在派发前落检查点；其间新收到的停止属于本次，即便未能开轮。"""
+        token = self._prepare_turn_token()
+        cancelled_before = token.cancelled
+        try:
+            yield token
+        finally:
+            if self._cancel is token and not cancelled_before and token.cancelled:
+                self._cancel_used = True
+
+    async def run_turn(self) -> TurnResult | None:
+        items = self._inbox.claim_turn()
+        if not items:
+            return None
+        self._prepare_turn_token()
         self._cancel_used = True
         self._running = True
         try:
@@ -697,6 +723,7 @@ class Agent(AgentSupport):
         # 压缩放在 turn 开头、第一个 step 之前：step 之间压会让同一轮里前后两次请求
         # 看到不同的历史，模型会以为自己失忆；turn 之间压则一切自洽。
         try:
+            self._cancel.raise_if_cancelled()
             await self._maybe_compact(spec, turn)
             result = await self._drive(turn, spec, texts)
         except Cancelled as exc:
@@ -753,7 +780,8 @@ class Agent(AgentSupport):
         # 后台提炼只在 turn **彻底收尾之后**看：日志已经 flush、`turn/end` 已经广播，
         # 此刻检测到的东西与用户看到的那一轮完全一致。同步调用、内部只建任务不 await，
         # 所以它既不拖慢这一轮的返回，也不会把异常抛回主循环。
-        if self._watcher is not None:
+        # 热会话换绑会保留 watcher 的冷却和去重，但定时轮不能继承前台提炼授权。
+        if self._watcher is not None and not self._services.get("scheduled_prompt"):
             self._watcher.after_turn(turn=result.turn, events=self._log.events)
         return result
 
@@ -2496,6 +2524,8 @@ class Agent(AgentSupport):
                     self._turn_stop_notes = stop.notes
 
                 await self._run_tools(calls, turn, step, spec=spec)
+                # 停止可能在等审批时到达。先补齐这批工具结果，再退出，不额外调模型。
+                self._cancel.raise_if_cancelled()
 
                 # 工具结果压力：本步执行完、历史已追加后再判定。压掉的是**更早**的
                 # 一段（from-tail 保留），刚产出的结果仍在近期保留区，不影响本步产出。

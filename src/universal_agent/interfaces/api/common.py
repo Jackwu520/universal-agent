@@ -32,7 +32,7 @@ def admin_token_matches(presented: str, expected: str) -> bool:
     """管理凭据比较：空凭据或未装配期望值一律拒绝，非空走常量时间比较。"""
     if not presented or not expected:
         return False
-    return hmac.compare_digest(presented, expected)
+    return hmac.compare_digest(presented.encode(), expected.encode())
 
 
 def admin_token_error(message: str = _ADMIN_TOKEN_INVALID_MESSAGE) -> HTTPException:
@@ -51,7 +51,12 @@ def require_admin_token(
     message: str = _ADMIN_TOKEN_INVALID_MESSAGE,
 ) -> None:
     """提取并校验管理凭据；失败抛与历史一致的 403 ADMIN_TOKEN_INVALID。"""
-    presented = presented_admin_token(request, allow_cookie=allow_cookie)
+    # 浏览器 Cookie 永远不是控制令牌。入口守卫已解析设备，依赖执行时再核对存活性。
+    if allow_cookie and getattr(request.state, "ua_device_id", None):
+        if request.state.ua_live():
+            return
+        raise admin_token_error(message)
+    presented = presented_admin_token(request, allow_cookie=False)
     if not admin_token_matches(presented, expected):
         raise admin_token_error(message)
 

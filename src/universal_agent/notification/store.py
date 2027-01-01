@@ -151,15 +151,19 @@ class NotificationStore:
             except (ValidationError, ValueError, TypeError) as exc:
                 self.load_errors.append(f"preferences: {type(exc).__name__}: {exc}")
 
-    def _save_notifications(self) -> None:
+    def _commit_notifications(self, records: dict[str, Notification]) -> None:
+        """调用方持锁。写入成功后才发布新快照，失败时读状态和去重索引都保持原值。"""
+        by_dedupe = {note.dedupe_key: note.id for note in records.values()}
         _atomic_write_text(
             _path(self._data_dir, "notifications.json"),
             json.dumps(
-                [n.model_dump(mode="json") for n in self._notifications.values()],
+                [n.model_dump(mode="json") for n in records.values()],
                 ensure_ascii=False,
                 indent=2,
             ),
         )
+        self._notifications = records
+        self._by_dedupe = by_dedupe
 
     def _save_channels(self) -> None:
         _atomic_write_text(
@@ -189,17 +193,31 @@ class NotificationStore:
         with self._lock:
             if note.dedupe_key in self._by_dedupe:
                 return None
-            self._notifications[note.id] = note
-            self._by_dedupe[note.dedupe_key] = note.id
-            self._save_notifications()
+            self._commit_notifications({**self._notifications, note.id: note})
             return note
 
     def update(self, note: Notification) -> None:
         with self._lock:
             if note.id not in self._notifications:
                 return
-            self._notifications[note.id] = note
-            self._save_notifications()
+            self._commit_notifications({**self._notifications, note.id: note})
+
+    def update_delivery(self, delivered: Notification) -> None:
+        """投递等待期间用户可以读、删或反馈。只合并投递字段，不回写旧反馈和正文。"""
+        with self._lock:
+            current = self._notifications.get(delivered.id)
+            if current is None:
+                return
+            self.update(
+                current.model_copy(
+                    update={
+                        "delivery": delivered.delivery,
+                        "attempts": delivered.attempts,
+                        "retry_count": delivered.retry_count,
+                        "next_retry_at": delivered.next_retry_at,
+                    }
+                )
+            )
 
     def get(self, note_id: str) -> Notification | None:
         with self._lock:
@@ -208,34 +226,75 @@ class NotificationStore:
     def delete(self, note_id: str) -> bool:
         """用户显式删除通知历史；安全审计由 TASK-08 独立维护，不受影响。"""
         with self._lock:
-            note = self._notifications.pop(note_id, None)
-            if note is None:
+            if note_id not in self._notifications:
                 return False
-            if self._by_dedupe.get(note.dedupe_key) == note_id:
-                self._by_dedupe.pop(note.dedupe_key, None)
-            self._save_notifications()
+            records = self._notifications.copy()
+            del records[note_id]
+            self._commit_notifications(records)
             return True
+
+    @staticmethod
+    def _snooze_due(note: Notification, now: datetime) -> bool:
+        until = note.feedback.snoozed_until
+        return (
+            until is not None
+            and until <= now
+            and note.delivery is not DeliveryState.CANCELLED
+            and not note.is_expired(now)
+        )
 
     def snoozed_due(self, now: datetime | None = None) -> list[Notification]:
         now = now or utcnow()
-        return [
-            n
-            for n in self.list_all()
-            if n.feedback.snoozed_until is not None
-            and n.feedback.snoozed_until <= now
-            and n.delivery is not DeliveryState.CANCELLED
-            and not n.is_expired(now)
-        ]
+        return [n for n in self.list_all() if self._snooze_due(n, now)]
+
+    def take_snooze(self, note_id: str, now: datetime) -> Notification | None:
+        """候选列表可能已过时；只认领当前仍到期的提醒，保留同时发生的反馈。"""
+        with self._lock:
+            note = self._notifications.get(note_id)
+            if note is None or not self._snooze_due(note, now):
+                return None
+            feedback = note.feedback.model_copy(update={"snoozed_until": None})
+            pending = note.model_copy(
+                update={
+                    "feedback": feedback,
+                    "delivery": DeliveryState.PENDING,
+                    "next_retry_at": None,
+                }
+            )
+            self.update(pending)
+            return pending
+
+    @staticmethod
+    def _retry_due(note: Notification, now: datetime) -> bool:
+        return (
+            note.delivery is DeliveryState.FAILED
+            and note.feedback.snoozed_until is None
+            and note.next_retry_at is not None
+            and note.next_retry_at <= now
+        )
 
     def retry_due(self, now: datetime | None = None) -> list[Notification]:
         now = now or utcnow()
-        return [
-            n
-            for n in self.list_all()
-            if n.delivery is DeliveryState.FAILED
-            and n.next_retry_at is not None
-            and n.next_retry_at <= now
-        ]
+        return [n for n in self.list_all() if self._retry_due(n, now)]
+
+    def take_retry(
+        self, note_id: str, *, due_at: datetime | None = None, retry_limit: int | None = None
+    ) -> Notification | None:
+        """手动与到期重试共用一次原子认领；不把此前扫描的整条记录写回。"""
+        with self._lock:
+            note = self._notifications.get(note_id)
+            if note is None or note.delivery is not DeliveryState.FAILED:
+                return None
+            if due_at is not None and not self._retry_due(note, due_at):
+                return None
+            if retry_limit is not None and note.retry_count >= retry_limit:
+                self.update(note.model_copy(update={"next_retry_at": None}))
+                return None
+            pending = note.model_copy(
+                update={"delivery": DeliveryState.PENDING, "next_retry_at": None}
+            )
+            self.update(pending)
+            return pending
 
     def list_all(
         self,
@@ -314,11 +373,11 @@ class NotificationStore:
                     days = prefs.retain_days_public
                 if now - note.created_at > timedelta(days=days):
                     to_delete.append(note.id)
-            for note_id in to_delete:
-                note = self._notifications.pop(note_id)
-                self._by_dedupe.pop(note.dedupe_key, None)
             if to_delete:
-                self._save_notifications()
+                records = self._notifications.copy()
+                for note_id in to_delete:
+                    del records[note_id]
+                self._commit_notifications(records)
             return len(to_delete)
 
     def recover(self) -> dict[str, int]:

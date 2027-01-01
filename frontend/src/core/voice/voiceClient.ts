@@ -6,7 +6,7 @@
  * 不静默吞掉。
  */
 
-import { parseApiErrorBody, type ParsedApiErrorBody } from '../api/client'
+import { parseApiErrorBody, requestAuthCheck, type ParsedApiErrorBody } from '../api/request'
 import { VOICE_SAMPLE_RATE, float32ToPcm16k } from './pcm'
 
 export interface VoiceStatus {
@@ -37,6 +37,7 @@ async function errorFromResponse(response: Response): Promise<string> {
   } catch {
     // 读不出响应体就按状态码兜底。
   }
+  if (response.status === 401 || parsed?.code === 'ADMIN_TOKEN_INVALID') requestAuthCheck()
   const message = parsed ? parsed.message ?? '' : text
   if (message) return message
   if (response.status === 503 || parsed?.code === 'VOICE_UNAVAILABLE') {
@@ -215,9 +216,10 @@ export class VoiceStream {
         }
       }
 
-      socket.onclose = () => {
+      socket.onclose = event => {
         this.ready = false
         if (this.closed) return
+        if (event?.code === 4403 || event?.code === 1006) requestAuthCheck()
         const error = new Error('语音连接已断开，请重试')
         if (!settled) {
           settle(() => reject(error))

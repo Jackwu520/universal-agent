@@ -989,6 +989,62 @@ async def test_group_approval_aggregation(tmp_path: Path, monkeypatch: Any) -> N
         assert rejected.status_code == 200, rejected.text
         assert rejected.json() == {"resolved": True, "approval_id": group_record.id}
         assert client.get(f"/sessions/{sid}/approvals", headers=headers).json() == []
+        shared = [
+            client.portal.call(
+                service.request_approval,
+                ApprovalRequest(
+                    session_id=scope,
+                    tool_call_id="same-call",
+                    tool="shell",
+                    arguments={"command": "ls"},
+                    danger=DangerLevel.EXEC,
+                    reason="群聊调用号相同",
+                ),
+            )
+            for scope in (sid, sub_id)
+        ]
+        assert (
+            client.post(
+                f"/sessions/{sid}/approvals/same-call", headers=headers, json={"approved": True}
+            ).status_code
+            == 409
+        )
+        assert {
+            row["id"] for row in client.get(f"/sessions/{sid}/approvals", headers=headers).json()
+        } == {r.id for r in shared}
+        assert client.post(
+            f"/authz/approvals/{shared[1].id}/decide",
+            headers=headers,
+            json={"approved": False, "version": shared[1].version},
+        ).json() == {
+            "resolved": True,
+            "approval_id": shared[1].id,
+        }
+        assert [
+            row["id"] for row in client.get(f"/sessions/{sid}/approvals", headers=headers).json()
+        ] == [shared[0].id]
+        child = client.portal.call(
+            service.request_approval,
+            ApprovalRequest(
+                session_id=sub_id,
+                tool_call_id=shared[0].id,
+                tool="shell",
+                arguments={"command": "pwd"},
+                danger=DangerLevel.EXEC,
+                reason="父记录与子工具重号",
+            ),
+        )
+        assert (
+            client.post(
+                f"/sessions/{sid}/approvals/{shared[0].id}",
+                headers=headers,
+                json={"approved": True},
+            ).status_code
+            == 409
+        )
+        assert {
+            row["id"] for row in client.get(f"/sessions/{sid}/approvals", headers=headers).json()
+        } == {shared[0].id, child.id}
 
 
 async def test_group_write_task_claim_merge_revert_and_reject(
@@ -1537,6 +1593,13 @@ async def test_group_codex_approval_routes_through_unified_broker(
             assert item["arguments"]["command"] == "echo hi"
             assert "需要执行命令" in item["reason"]
             assert item["output_session"]
+            assert item["execution_root"] == str(await asyncio.to_thread(tmp_path.resolve))
+            assert item["source_member"] and item["version"] == 1
+            [exact] = client.get(
+                "/authz/approvals", headers=headers, params={"record_id": item["id"]}
+            ).json()
+            assert exact["session_id"] == item["output_session"]
+            assert exact["execution_root"] == item["execution_root"]
             detail = client.get(f"/sessions/{sid}", headers=headers).json()
             assert {p["approval_id"] for p in detail["pending_approvals"]} == {"call-ask"}
 
