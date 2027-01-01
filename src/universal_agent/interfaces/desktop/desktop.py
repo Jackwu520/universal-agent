@@ -40,6 +40,7 @@ import json
 import logging
 import os
 import secrets
+import shutil
 import subprocess
 import sys
 import threading
@@ -269,7 +270,7 @@ def run_edge_app(url: str, *, home: Path) -> bool:
         # 新 profile 首次启动时 Edge 会弹"在所有设备上同步你的浏览数据"，
         # 它盖在应用界面正中间，比任何功能 bug 都更像"这软件坏了"。这几个开关合起来关掉它。
         "--disable-features=msEdgeSidebarV2,msEdgeIdentityPromo,msEdgeSyncPromo,msEdgePromotions",
-        *caption_theme_args(),
+        *caption_theme_args(home),
     ]
     _log.info("窗口进程 %s", browser)
     proc = subprocess.Popen(
@@ -375,17 +376,24 @@ def focus_existing_window() -> bool:
 CAPTION_THEME_DIR = Path(__file__).with_name("assets") / "caption-theme"
 
 
-def caption_theme_args() -> list[str]:
+def caption_theme_args(home: Path) -> list[str]:
     """给 Edge `--app` 窗口套用智能体松绿标题栏（只作用于本应用 profile）。
 
     Win10 上 `--app` 窗口跟随系统强调色，网页 CSS 与 DWM 单窗口 API 都改不到；
     Chromium 主题扩展只影响本次启动的窗口，不动用户日常 Edge 与系统颜色。
+    主题先复制到用户数据目录再加载，避免 Edge 写入 `Cached Theme.pak` 污染源码树。
     """
-    if not (CAPTION_THEME_DIR / "manifest.json").is_file():
+    source = CAPTION_THEME_DIR / "manifest.json"
+    if not source.is_file():
         return []
+    target = home / "caption-theme"
+    target.mkdir(parents=True, exist_ok=True)
+    manifest = target / "manifest.json"
+    if not manifest.is_file() or manifest.read_bytes() != source.read_bytes():
+        shutil.copyfile(source, manifest)
     return [
-        f"--load-extension={CAPTION_THEME_DIR}",
-        f"--disable-extensions-except={CAPTION_THEME_DIR}",
+        f"--load-extension={target}",
+        f"--disable-extensions-except={target}",
     ]
 
 
