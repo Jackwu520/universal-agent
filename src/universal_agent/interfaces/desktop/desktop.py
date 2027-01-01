@@ -269,6 +269,7 @@ def run_edge_app(url: str, *, home: Path) -> bool:
         # 新 profile 首次启动时 Edge 会弹"在所有设备上同步你的浏览数据"，
         # 它盖在应用界面正中间，比任何功能 bug 都更像"这软件坏了"。这几个开关合起来关掉它。
         "--disable-features=msEdgeSidebarV2,msEdgeIdentityPromo,msEdgeSyncPromo,msEdgePromotions",
+        *caption_theme_args(),
     ]
     _log.info("窗口进程 %s", browser)
     proc = subprocess.Popen(
@@ -369,6 +370,23 @@ def focus_existing_window() -> bool:
     user32.ShowWindow(found[0], 9)  # SW_RESTORE
     user32.SetForegroundWindow(found[0])
     return True
+
+
+CAPTION_THEME_DIR = Path(__file__).with_name("assets") / "caption-theme"
+
+
+def caption_theme_args() -> list[str]:
+    """给 Edge `--app` 窗口套用智能体松绿标题栏（只作用于本应用 profile）。
+
+    Win10 上 `--app` 窗口跟随系统强调色，网页 CSS 与 DWM 单窗口 API 都改不到；
+    Chromium 主题扩展只影响本次启动的窗口，不动用户日常 Edge 与系统颜色。
+    """
+    if not (CAPTION_THEME_DIR / "manifest.json").is_file():
+        return []
+    return [
+        f"--load-extension={CAPTION_THEME_DIR}",
+        f"--disable-extensions-except={CAPTION_THEME_DIR}",
+    ]
 
 
 def run_window(url: str | None = None, *, html: str | None = None, debug: bool = False) -> None:

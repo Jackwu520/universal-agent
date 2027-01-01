@@ -1,0 +1,14 @@
+{
+  "manifest_version": 2,
+  "name": "Universal Agent Caption",
+  "version": "1.0",
+  "theme": {
+    "colors": {
+      "frame": [47, 107, 90],
+      "frame_inactive": [47, 107, 90],
+      "toolbar": [47, 107, 90],
+      "tab_background_text": [255, 255, 255],
+      "bookmark_text": [255, 255, 255]
+    }
+  }
+}
